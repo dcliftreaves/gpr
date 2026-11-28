@@ -81,6 +81,10 @@ typedef struct _stream
 		{
 			void *buffer;	//!< Memory buffer that contains the stream
 			size_t size;	//!< Length of the stream (in bytes)
+			size_t max_size; //!< Maximum growable size (0 = fixed capacity)
+			void *(*alloc_fn)(size_t);
+			void (*free_fn)(void *);
+			int heap_owned; //!< Non-zero if buffer should be freed via free_fn on growth
 
 		} memory;		//!< Parameters for a stream in a memory buffer
 
@@ -119,6 +123,11 @@ extern "C" {
     CODEC_ERROR OpenStreamBuffer(STREAM *stream, void *buffer, size_t size);
 
     CODEC_ERROR CreateStreamBuffer(STREAM *stream, void *buffer, size_t size);
+
+    CODEC_ERROR CreateGrowableStreamBuffer(STREAM *stream, void *buffer, size_t size, size_t max_size,
+                                           void *(*alloc_fn)(size_t), void (*free_fn)(void *));
+
+    CODEC_ERROR EnsureStreamCapacity(STREAM *stream, size_t additional_bytes);
 
     CODEC_ERROR GetStreamBuffer(STREAM *stream, void **buffer_out, size_t *size_out);
 

@@ -934,7 +934,14 @@ static bool read_dng(const gpr_allocator*       allocator,
 
                     tuning_info.noise_scale = noise_function.Scale();
                     tuning_info.noise_offset = noise_function.Offset();
-                    //LogPrint( "Noise profile s = %f, o = %f ", tuning_info.noise_scale, tuning_info.noise_offset );
+                    memset(&tuning_info.noise_profile, 0, sizeof(tuning_info.noise_profile));
+                    uint32_t nplanes = noise_profile.NumFunctions();
+                    if (nplanes > GPR_NOISE_MAX_PLANES) nplanes = GPR_NOISE_MAX_PLANES;
+                    tuning_info.noise_profile.planes = nplanes;
+                    for (uint32_t p = 0; p < nplanes; ++p) {
+                        tuning_info.noise_profile.scale[p] = noise_profile.NoiseFunction(p).Scale();
+                        tuning_info.noise_profile.offset[p] = noise_profile.NoiseFunction(p).Offset();
+                    }
                }
                 
                 // GainMap
@@ -1170,9 +1177,24 @@ static bool write_dng(const gpr_allocator*          allocator,
 
 
         // Add noise profile
-        // The public tuning structure represents plane zero. Preserve the complete
-        // camera profile when its scalar values match the requested tuning.
-        if (source_noise && source_noise->NumFunctions() > 1 &&
+        // Prefer an explicit valid multi-plane noise_profile unless the caller
+        // explicitly overrode the legacy scalar plane-0 pair.
+        bool scalar_matches_profile0 =
+            (tuning_info->noise_scale == 0.0 && tuning_info->noise_offset == 0.0) ||
+            (tuning_info->noise_profile.planes > 0 &&
+             tuning_info->noise_profile.scale[0] == tuning_info->noise_scale &&
+             tuning_info->noise_profile.offset[0] == tuning_info->noise_offset);
+        if (gpr_noise_profile_is_valid(&tuning_info->noise_profile) && scalar_matches_profile0)
+        {
+            std::vector<dng_noise_function> noiseFunctions;
+            noiseFunctions.reserve(tuning_info->noise_profile.planes);
+            for (uint32_t p = 0; p < tuning_info->noise_profile.planes; ++p) {
+                noiseFunctions.push_back(dng_noise_function(
+                    tuning_info->noise_profile.scale[p], tuning_info->noise_profile.offset[p]));
+            }
+            negative->SetNoiseProfile(dng_noise_profile(noiseFunctions));
+        }
+        else if (source_noise && source_noise->NumFunctions() > 1 &&
             source_noise->NoiseFunction(0).Scale() == tuning_info->noise_scale &&
             source_noise->NoiseFunction(0).Offset() == tuning_info->noise_offset)
         {

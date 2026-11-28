@@ -100,8 +100,43 @@ static void classify_test(const char *path) {
     REQUIRE(gpr_check_vc5(&gpr,malloc,free));
     free(payload.buffer);free(gpr.buffer);free(dng.buffer);free(raw.buffer);gpr_parameters_destroy(&parameters,free);
 }
+static void calibration_v2_test(void) {
+    gpr_frame_calibration_v2 cal;
+    gpr_parameters params, parsed;
+    gpr_allocator allocator={malloc,free};
+    gpr_buffer raw={0}, dng={0};
+    unsigned i;
+    gpr_frame_calibration_v2_set_defaults(&cal);
+    REQUIRE(gpr_frame_calibration_v2_is_valid(&cal));
+    cal.struct_size = 0; REQUIRE(!gpr_frame_calibration_v2_is_valid(&cal));
+    gpr_frame_calibration_v2_set_defaults(&cal);
+    cal.noise_profile.planes = 3;
+    cal.noise_profile.scale[0] = 0.00027; cal.noise_profile.offset[0] = 1e-7;
+    cal.noise_profile.scale[1] = 0.00031; cal.noise_profile.offset[1] = 2e-7;
+    cal.noise_profile.scale[2] = 0.00045; cal.noise_profile.offset[2] = 3e-7;
+    snprintf(cal.profile_id, sizeof(cal.profile_id), "x2d-100c-iso100-v1");
+    REQUIRE(gpr_frame_calibration_v2_is_valid(&cal));
+    gpr_parameters_set_defaults(&params);
+    params.input_width=128; params.input_height=96; params.input_pitch=256;
+    params.enable_preview=false; params.tuning_info.pixel_format=PIXEL_FORMAT_RGGB_14;
+    params.tuning_info.noise_profile = cal.noise_profile;
+    raw.size=128*96*2; raw.buffer=malloc(raw.size); REQUIRE(raw.buffer);
+    for (i=0;i<128*96;++i) ((uint16_t *)raw.buffer)[i]=(uint16_t)(i%16384);
+    REQUIRE(gpr_convert_raw_to_dng(&allocator,&params,&raw,&dng));
+    gpr_parameters_set_defaults(&parsed);
+    REQUIRE(gpr_parse_metadata(&allocator,&dng,&parsed));
+    REQUIRE(parsed.tuning_info.noise_profile.planes == 3);
+    for (i=0;i<3;++i) {
+        REQUIRE(parsed.tuning_info.noise_profile.scale[i] == cal.noise_profile.scale[i]);
+        REQUIRE(parsed.tuning_info.noise_profile.offset[i] == cal.noise_profile.offset[i]);
+    }
+    REQUIRE(parsed.tuning_info.noise_scale == cal.noise_profile.scale[0]);
+    REQUIRE(parsed.tuning_info.noise_offset == cal.noise_profile.offset[0]);
+    free(dng.buffer); free(raw.buffer);
+    gpr_parameters_destroy(&params,free); gpr_parameters_destroy(&parsed,free);
+}
 int main(int argc,char **argv) {
-    REQUIRE(argc==2);copy_test();classify_test(argv[1]);
-    puts("PASS: public C symbols, owned parameter copies, all allocation failures, borrowed JPEG and metadata-only VC-5 classification");
+    REQUIRE(argc==2);copy_test();classify_test(argv[1]);calibration_v2_test();
+    puts("PASS: public C symbols, owned parameter copies, calibration v2 multi-plane noise, and metadata-only VC-5 classification");
     return 0;
 }
