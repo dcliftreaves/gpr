@@ -91,3 +91,9 @@ Use one developer-day to qualify the existing still and video paths and decide w
 | 10–12 | Rerun old-reader/new-writer and new-reader/old-writer checks, package the SDK, and repeat the documented workflow from a clean install. | Attach a reproducible command and result for each supported mode. Record outstanding failures and select the next change using measured fidelity, speed and compatibility. |
 
 At hour 3, prioritize any loss of source calibration before judging creative renders. At hour 6, select the Pi candidates using the measured rate and error. If full-resolution throughput misses the target, qualify a crop or lower-resolution mode and keep the full-resolution measurement. At hour 12, qualify only the paths actually exercised. Sensor readout, lens calibration and sustained recording on an X2D require separate hardware measurements.
+
+### First calibration result
+
+Across the six bundled GoPro GPRs, DNG NoiseProfile contains one scale/offset pair per file. All 21 Adobe-converted X2D DNGs in the local ISO-stratified collection contain three pairs per file. This metadata inventory describes the converted X2D files. It does not establish which coefficients came directly from the camera.
+
+A synthetic three-plane DNG reproduced a native still-converter error: the first GPR retained only plane zero. The native DNG rewrite and DNG/GPR conversions now carry the complete source profile when the caller keeps the source noise tuning. The public tuning structure still exposes its original scalar pair. The release tests check coefficient preservation in native still conversion and in GVID editable exports. The complete calibration and rendering comparison on the real sequence remains open.
