@@ -353,6 +353,8 @@ class Media(unittest.TestCase):
     def test_sdk_full_optics_baselines_and_explicit_apple_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); meta=metadata()
+            noise=(.001,.00001,.002,.00002,.003,.00003)
+            meta['image'].append(media.record(51041,12,6,struct.pack('<6d',*noise)))
             planes=[]
             for channel in range(3):
                 planes.extend((1.+channel/1000, .001+channel*.0001, -.00001, .000001, .00002, -.00003))
@@ -373,6 +375,11 @@ class Media(unittest.TestCase):
             media.write(source,meta,np.arange(128*96,dtype='<u2').tobytes())
             run([args.sdk,'-i',source,'-o',encoded,'--no-preview'])
             run([args.sdk,'-i',encoded,'-o',decoded])
+            rewritten=root/'rewritten.dng'
+            run([args.sdk,'-i',source,'-o',rewritten])
+            for path in (encoded,decoded,rewritten):
+                tags=media.extract(path,14)['image']
+                self.assertEqual(media.values(next(t for t in tags if t['code']==51041)),noise)
             with tifffile.TiffFile(decoded) as f:
                 page=f.pages[0]
                 if 33422 not in page.tags:page=next(p for p in page.pages if 33422 in p.tags)

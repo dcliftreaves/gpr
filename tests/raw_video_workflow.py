@@ -31,7 +31,9 @@ def calibration(bits, cfa, width=128, height=96):
                        tag(50717,4,'I',((1 << bits)-1,)),
                        tag(50728,5,'I',(1,2,1,1,2,3)),
                        tag(50721,10,'i',(1,1,0,1,0,1,0,1,1,1,0,1,0,1,0,1,1,1)),
-                       tag(50778,3,'H',(21,))],
+                       tag(50778,3,'H',(21,)),
+                       # Distinct scale/offset pairs expose dropped or reordered color planes.
+                       tag(51041,12,'d',(0.001,0.00001,0.002,0.00002,0.003,0.00003))],
                 exif=[tag(33434,5,'I',(1,120)),tag(34855,3,'H',(800,))], gps=[])
 
 
