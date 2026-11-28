@@ -9,6 +9,7 @@
 | Convert stills and preserve calibration | [SDK API](stock-sdk-api.md) and [SDK parameter JSON](stock-sdk-parameter-json.md) |
 | Build or consume a reduced package | [Build profiles](stock-build-profiles.md) |
 | Check supported behavior and performance | [Release verification](stock-release-20261121.md) |
+| Follow next-generation compatibility and integration work | [Roadmap and compatibility contract](stock-next-generation-raw.md) |
 | Understand project direction and research | [Vision](../VISION.md) and [research notes](stock-project-research.md) |
 
 ## Code boundaries
