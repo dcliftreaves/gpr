@@ -353,7 +353,7 @@ class Media(unittest.TestCase):
     def test_sdk_full_optics_baselines_and_explicit_apple_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); meta=metadata()
-            noise=(.001,.00001,.002,.00002,.003,.00003)
+            noise=(.00026960860608834977,6.643093823676594e-08,.002,.00002,.003,.00003)
             meta['image'].append(media.record(51041,12,6,struct.pack('<6d',*noise)))
             planes=[]
             for channel in range(3):
@@ -410,6 +410,19 @@ class Media(unittest.TestCase):
             self.assertEqual(params['tuning_info']['warp']['planes'],3)
             self.assertEqual(params['tuning_info']['warp']['radial'][:4],planes[:4])
             metadata_json=root/'metadata.json';metadata_json.write_text(json.dumps(params))
+            unchanged=root/'unchanged.dng'
+            run([args.sdk,'-i',encoded,'-a',metadata_json,'-o',unchanged])
+            tags=media.extract(unchanged,14)['image']
+            self.assertEqual(media.values(next(t for t in tags if t['code']==51041)),noise)
+            # A caller changing either scalar still requests one uniform profile.
+            override=root/'override.json'
+            override_params=json.loads(metadata_json.read_text())
+            override_params['tuning_info']['noise_offset']=0.0007
+            override.write_text(json.dumps(override_params))
+            overridden=root/'overridden.gpr'
+            run([args.sdk,'-i',source,'-a',override,'-o',overridden,'--no-preview'])
+            tags=media.extract(overridden,14)['image']
+            self.assertEqual(media.values(next(t for t in tags if t['code']==51041)),(noise[0],0.0007))
             raw=root/'source.raw';np.arange(128*96,dtype='<u2').tofile(raw)
             repacked=root/'json.dng';run([args.sdk,'-i',raw,'-a',metadata_json,'-o',repacked])
             with tifffile.TiffFile(repacked) as f:

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -19,6 +20,24 @@ def convert(binary, source, target):
     subprocess.run([binary, '-i', source, '-o', target], check=True, timeout=90)
     if not target.is_file() or not target.stat().st_size:
         raise ValueError(f'empty or missing output: {target}')
+
+
+def check_even_height(current, upstream):
+    width, height = 128, 98
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        source = work/'source.raw'
+        words = [(i * 79) % 16384 for i in range(width * height)]
+        source.write_bytes(struct.pack(f'<{len(words)}H', *words))
+        gpr = work/'nonaligned.gpr'
+        subprocess.run([current, '-i', source, '-o', gpr, '-w', str(width),
+                        '-h', str(height), '-x', 'rggb14', '--no-preview'], check=True, timeout=90)
+        new, old = work/'new.raw', work/'old.raw'
+        convert(current, gpr, new)
+        convert(upstream, gpr, old)
+        if new.stat().st_size != len(words) * 2 or digest(new) != digest(old):
+            raise ValueError('upstream decoder disagrees on even, non-eight-aligned RGGB14')
+
 
 
 def main():
@@ -48,6 +67,8 @@ def main():
                 if current.stat().st_size != item['bytes'] or digest(current) != digest(previous):
                     raise ValueError(f'upstream decoder disagrees on new GPR: {source}')
         print('Passed', item['path'])
+    if args.upstream_sdk:
+        check_even_height(args.sdk, args.upstream_sdk)
 
 
 if __name__ == '__main__':

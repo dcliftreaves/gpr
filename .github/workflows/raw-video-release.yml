@@ -28,6 +28,7 @@ jobs:
         if: matrix.os == 'macos-15'
         uses: actions/checkout@v6
         with:
+          repository: gopro/gpr
           ref: 446c736a38fb14f51343605c0780d347dc602f89
           path: .compat/upstream
           persist-credentials: false

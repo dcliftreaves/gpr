@@ -247,6 +247,13 @@ three noise scale/offset pairs. The input had zero retained GPS records. The
 comparison covers the supported typed records rather than opaque private data
 or the source preview. These are single-frame fidelity and size measurements.
 
+The original GoPro SDK (446c736a) also opens both exported GPRs. Its RAW output
+contains 204,120,000 bytes in each case. For every one of the 102,060,000
+samples at both presets, the original decoder returns the current 16-bit value
+shifted right by two bits. Use the current decoder or the editable DNG for the
+full 16-bit output domain. A separate 128 × 98 RGGB14 GPR produced identical
+Bayer words with both readers.
+
 The overall RMSE weights each Bayer sample equally. Splitting this frame by
 source signal (black level 4096, white level 62914) shows where the error falls.
 Bias is the mean decoded count minus the source count over all CFA sites.
