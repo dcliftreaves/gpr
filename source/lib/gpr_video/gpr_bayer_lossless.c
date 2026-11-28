@@ -111,6 +111,14 @@ static inline int32_t med_predict(int32_t a, int32_t b, int32_t c) {
     return a + b - c;
 }
 
+static inline uint32_t zigzag_encode(int32_t diff) {
+    return (diff >= 0) ? ((uint32_t)diff << 1) : (((uint32_t)(-(int64_t)diff) << 1) - 1U);
+}
+
+static inline int32_t zigzag_decode(uint32_t u) {
+    return (u & 1U) ? -(int32_t)((u >> 1) + 1U) : (int32_t)(u >> 1);
+}
+
 static inline unsigned rice_k(uint32_t acc, uint32_t cnt) {
     unsigned k = 0;
     while ((cnt << k) < acc && k < 15) k++;
@@ -165,7 +173,7 @@ int gpr_bayer_lossless_encode(const uint16_t *pixels, uint32_t width, uint32_t h
             if (diff >= half) diff -= range;
             else if (diff < -half) diff += range;
 
-            uint32_t u = (uint32_t)((diff << 1) ^ (diff >> 31));
+            uint32_t u = zigzag_encode(diff);
             unsigned ph = phase_row | (x & 1U);
             unsigned k = rice_k(acc[ph], cnt[ph]);
             uint32_t q = u >> k;
@@ -247,7 +255,7 @@ int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
             if (q < BL_ESCAPE_LIMIT) {
                 uint32_t rem = br_get(&r, k);
                 u = (q << k) | rem;
-                int32_t diff = (int32_t)((u >> 1) ^ (uint32_t)(-(int32_t)(u & 1U)));
+                int32_t diff = zigzag_decode(u);
                 raw_val = (uint32_t)(pred + diff) & mask;
             } else {
                 raw_val = br_get(&r, sample_bits);
@@ -256,7 +264,7 @@ int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
                 int32_t range = (int32_t)(1U << sample_bits);
                 if (diff >= half) diff -= range;
                 else if (diff < -half) diff += range;
-                u = (uint32_t)((diff << 1) ^ (diff >> 31));
+                u = zigzag_encode(diff);
             }
             if (r.underflow) return GPR_BL_CORRUPT;
 
