@@ -1,0 +1,41 @@
+{
+  "upstream": "gopro/gpr@446c736a38fb14f51343605c0780d347dc602f89",
+  "samples": [
+    {
+      "path": "Fusion/GPBK7066.GPR",
+      "input_sha256": "c03eccdc334dc5b35cf6385799b219f4c9a0bc18ccbe70fe433237d98f352247",
+      "raw_sha256": "44732fc1dbc2883b89f33be4f6a7b2cd1f93c401c75859e4d82ad96be7399527",
+      "bytes": 18624000
+    },
+    {
+      "path": "Fusion/GPFR7066.GPR",
+      "input_sha256": "096f8eba6a39739bb6cea4b835464c9b35d8ef2c6e6a622e3c3d1760221f32b2",
+      "raw_sha256": "58382d65b40cdd82b33f3b91a47de1b5f329a6289bafc20a88d30a4543f97ed3",
+      "bytes": 18624000
+    },
+    {
+      "path": "HERO7/GOPR9231.GPR",
+      "input_sha256": "0c2003137feb0ca7c9a8adf6cd832bc8fba7ff1b89cf5d77822b22558b9a20fe",
+      "raw_sha256": "fab22db6b11e8ecb220e54e35a5b81d98500db26ff2cc741b84c472d09d0b220",
+      "bytes": 24000000
+    },
+    {
+      "path": "HERO9/GOPR0002.GPR",
+      "input_sha256": "9249208a3482d6d71d39575210fe19ab3dd737e5e446a4d0718d4bd9d3c4358b",
+      "raw_sha256": "6592240ad9710edba5190fd1fd17c951cdb9f2359cedd3d2ab6728efaafcf882",
+      "bytes": 46503936
+    },
+    {
+      "path": "Hero5/GOPR2657.GPR",
+      "input_sha256": "cf4bf90f2cff3ed36e2e51a632078537d1eddc1149279de4ecce1cb2c1879d5b",
+      "raw_sha256": "fc4da317d5acd87ff502b5f692da8a2b5e8562297c7a30ab4d774ee3cd718166",
+      "bytes": 24000000
+    },
+    {
+      "path": "Hero6/GOPR0024.GPR",
+      "input_sha256": "82e8abdbe66db44e08f01078fe3174cd77d8a9414844f0526cd2d8177cec9778",
+      "raw_sha256": "7c0fa7faa996b89b68cbafd60b69a5d6b3d6338ec63b620944eb5749400dac43",
+      "bytes": 24000000
+    }
+  ]
+}

@@ -336,6 +336,9 @@ if(GPR_BUILD_MEDIA_TESTS)
   target_link_libraries(sdk_c_api_test gpr_sdk)
   add_test(NAME sdk_c_api COMMAND sdk_c_api_test ${gpr_SOURCE_DIR}/tests/fixtures/stock_preview/128x96-q3.vc5)
   set_tests_properties(sdk_c_api PROPERTIES TIMEOUT 60)
+  add_test(NAME legacy_gpr_compatibility COMMAND ${PYTHON_EXECUTABLE}
+    ${gpr_SOURCE_DIR}/tests/legacy_gpr_compat.py --sdk $<TARGET_FILE:gpr_tools>)
+  set_tests_properties(legacy_gpr_compatibility PROPERTIES TIMEOUT 180)
   add_test(NAME raw_media COMMAND ${PYTHON_EXECUTABLE} ${gpr_SOURCE_DIR}/tests/raw_media_test.py
     --sdk $<TARGET_FILE:gpr_tools> --decoder $<TARGET_FILE:stock_video> --capture $<TARGET_FILE:gpr_capture_app>
     --sdk-probe $<TARGET_FILE:sdk_bayer_probe>)
