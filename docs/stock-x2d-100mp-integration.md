@@ -247,6 +247,20 @@ three noise scale/offset pairs. The input had zero retained GPS records. The
 comparison covers the supported typed records rather than opaque private data
 or the source preview. These are single-frame fidelity and size measurements.
 
+The overall RMSE weights each Bayer sample equally. Splitting this frame by
+source signal (black level 4096, white level 62914) shows where the error falls.
+Bias is the mean decoded count minus the source count over all CFA sites.
+
+| Source signal above black, fraction of white minus black | Samples | Q3 RMSE | Q4 RMSE | Q3 bias | Q4 bias |
+|---|---:|---:|---:|---:|---:|
+| Below 5% (including below black) | 34,453,380 | 169.55 | 143.75 | −8.44 | −11.82 |
+| 5% to below 75% | 67,590,293 | 307.51 | 250.59 | −21.31 | −18.45 |
+| 75% and above | 16,327 | 806.43 | 699.02 | −190.32 | −167.70 |
+
+Highlights account for only 0.016% of this frame. A highlight-rich sequence
+is needed to qualify that region. Q4 reduced RMSE in all three regions while
+its mean shadow bias moved further below zero.
+
 To repeat on a locally held X2D Bayer DNG, set `INPUT` to the DNG path and
 `BUILD` to the raw-video-sdk build directory. Run from the repository root in
 a directory tree where the two output directories do not already exist.
