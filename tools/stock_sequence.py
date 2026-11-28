@@ -48,8 +48,8 @@ def pack(inputs, output, quality, sample_bits=14, fps_num=24, fps_den=1, receipt
         staged=Path(temp)/'sequence.gvid'
         first,_,_=checked_frame(inputs[0],sample_bits,quality)
         w,h=first['width'],first['height']
-        if not (0<w<=8192 and 0<h<=6144 and w%8==h%8==0):
-            raise ValueError('GVID requires dimensions divisible by eight within 8192x6144; no implicit crop')
+        if not video.valid_v3_geometry(w,h):
+            raise ValueError('GVID v3 requires even dimensions within 16384 per axis and 128 Mi pixels')
         clip_meta=metadata_bytes(dict(schema='gpr.stock_sequence.v1',timestamp_source='synthetic_nominal_rate'))
         reserved=struct.pack('<5I',len(clip_meta),1,zlib.crc32(clip_meta),0,0)
         header=video.CLIP.pack(b'GVID',3,64,b'VC5\0',w,h,fps_num,fps_den,quality,

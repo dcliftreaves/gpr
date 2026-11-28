@@ -23,6 +23,8 @@ def convert(inputs, output, sdk, bits=14, quality=3, fps_num=24, fps_den=1):
     geometry=None
     for source in inputs:
         meta=raw_media.extract(source,bits)
+        if not stock_video.valid_v3_geometry(meta['width'],meta['height']):
+            raise ValueError('source dimensions exceed the GVID v3 geometry limits or are odd')
         this=tuple(meta[k] for k in ('width','height','sample_bits','cfa'))
         if geometry is not None and this!=geometry:raise ValueError('sequence geometry/domain differs')
         geometry=this

@@ -24,6 +24,20 @@ jobs:
         run: cmake --preset raw-video-sdk -DGPR_BUILD_PREVIEW_TOOLS=ON
       - run: cmake --build --preset raw-video-sdk
       - run: ctest --preset raw-video-sdk
+      - name: Check out the original GoPro SDK for cross-reading
+        if: matrix.os == 'macos-15'
+        uses: actions/checkout@v6
+        with:
+          repository: gopro/gpr
+          ref: 446c736a38fb14f51343605c0780d347dc602f89
+          path: .compat/upstream
+          persist-credentials: false
+      - name: Read new stock GPR files with both SDKs
+        if: matrix.os == 'macos-15'
+        run: |
+          cmake -S .compat/upstream -B "${RUNNER_TEMP}/original-sdk" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_STANDARD=11
+          cmake --build "${RUNNER_TEMP}/original-sdk" --target gpr_tools --parallel 4
+          python tests/legacy_gpr_compat.py --sdk build/raw-video-sdk/source/app/gpr_tools/gpr_tools --upstream-sdk "${RUNNER_TEMP}/original-sdk/source/app/gpr_tools/gpr_tools"
       - name: Verify downstream source embedding and relocated packages
         run: python tests/build_profiles.py --work-dir "${{ runner.temp }}/gpr-profiles" --full-build build/raw-video-sdk
       - uses: actions/upload-artifact@v7

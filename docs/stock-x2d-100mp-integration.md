@@ -224,3 +224,60 @@ The broader Release configuration with native preview enabled also passed
 10/10 CTest entries on M5; this guards existing preview/capture interactions.
 The installed package contains the crop helper and this document. No sanitizer
 run or Pi/camera validation was performed for this candidate.
+
+## Full-frame editable export through the still-sequence CLI
+
+A real Adobe-converted X2D DNG (11664 × 8750, RGGB16, SHA-256
+`8bb6f7af53f124d46881416d7f6a6bb3aeabb47f96215cead1ad8d5cfb96ecaa`)
+passed the single-frame still → GVID v3 → editable GPR and DNG workflow.
+The standalone sequence packer previously rejected this frame after encoding
+because it applied v2 geometry limits. It now uses the same geometry check as
+the Python v3 reader. No crop was applied.
+
+| Preset | VC-5 bits per Bayer sample | Decoded mosaic RMSE (16-bit counts) |
+|---|---:|---:|
+| Q3 | 1.338 | 269.13 |
+| Q4 | 1.781 | 220.55 |
+
+For each preset, the independent TIFF decode of the source mosaic matched the
+SHA-256 of the encoder input. RMSE compares that mosaic to the exported DNG
+over all pixels, before black-level subtraction. Both exports retained all 52
+image and 23 EXIF records carried by the typed metadata path, including all
+three noise scale/offset pairs. The input had zero retained GPS records. The
+comparison covers the supported typed records rather than opaque private data
+or the source preview. These are single-frame fidelity and size measurements.
+
+The original GoPro SDK (446c736a) also opens both exported GPRs. Its RAW output
+contains 204,120,000 bytes in each case. For every one of the 102,060,000
+samples at both presets, the original decoder returns the current 16-bit value
+shifted right by two bits. Use the current decoder or the editable DNG for the
+full 16-bit output domain. A separate 128 × 98 RGGB14 GPR produced identical
+Bayer words with both readers.
+
+The overall RMSE weights each Bayer sample equally. Splitting this frame by
+source signal (black level 4096, white level 62914) shows where the error falls.
+Bias is the mean decoded count minus the source count over all CFA sites.
+
+| Source signal above black, fraction of white minus black | Samples | Q3 RMSE | Q4 RMSE | Q3 bias | Q4 bias |
+|---|---:|---:|---:|---:|---:|
+| Below 5% (including below black) | 34,453,380 | 169.55 | 143.75 | −8.44 | −11.82 |
+| 5% to below 75% | 67,590,293 | 307.51 | 250.59 | −21.31 | −18.45 |
+| 75% and above | 16,327 | 806.43 | 699.02 | −190.32 | −167.70 |
+
+Highlights account for only 0.016% of this frame. A highlight-rich sequence
+is needed to qualify that region. Q4 reduced RMSE in all three regions while
+its mean shadow bias moved further below zero.
+
+To repeat on a locally held X2D Bayer DNG, set `INPUT` to the DNG path and
+`BUILD` to the raw-video-sdk build directory. Run from the repository root in
+a directory tree where the two output directories do not already exist.
+
+```sh
+for quality in 3 4; do
+  python3 tools/raw_sequence.py "$INPUT" --sample-bits 16 --quality "$quality" \
+    --sdk "$BUILD/source/app/gpr_tools/gpr_tools" --output "x2d-q$quality" || exit 1
+  python3 tools/stock_video.py extract "x2d-q$quality/sequence.gvid" \
+    --decoder "$BUILD/source/app/stock_video/stock_video" \
+    --out-dir "x2d-q$quality/editable" --editable both || exit 1
+done
+```

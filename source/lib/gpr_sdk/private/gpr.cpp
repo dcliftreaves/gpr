@@ -725,7 +725,8 @@ static bool read_dng(const gpr_allocator*       allocator,
                            gpr_buffer_auto*     vc5_image_buffer,
                            gpr_parameters*      convert_params = NULL,
                            bool*                is_vc5_format = NULL,
-                           double*               render_baseline = NULL )
+                           double*               render_baseline = NULL,
+                           dng_noise_profile*   source_noise = NULL )
 {
     dng_host host;
     
@@ -829,6 +830,9 @@ static bool read_dng(const gpr_allocator*       allocator,
             if( is_vc5_format )
                 *is_vc5_format = false;
         }
+
+        if (source_noise && negative->HasNoiseProfile())
+            *source_noise = negative->NoiseProfile();
 
         if (render_baseline) *render_baseline=negative->BaselineExposure();
         const dng_image& raw_image = negative->RawImage();
@@ -1022,7 +1026,8 @@ static bool write_dng(const gpr_allocator*          allocator,
                       const gpr_buffer_auto*        raw_image_buffer,
                             bool                    compress_raw_to_vc5,
                             gpr_buffer_auto*        vc5_image_buffer,
-                      const gpr_parameters*   	    convert_params, int quality = -1 )
+                      const gpr_parameters*   	    convert_params, int quality = -1,
+                      const dng_noise_profile* source_noise = NULL )
 {
     gpr_profile_info* profile_info  = (gpr_profile_info *) &convert_params->profile_info;
     const gpr_exif_info*    exif_info     = &convert_params->exif_info;
@@ -1165,7 +1170,15 @@ static bool write_dng(const gpr_allocator*          allocator,
 
 
         // Add noise profile
-        if ( tuning_info->noise_scale > 0 )
+        // The public tuning structure represents plane zero. Preserve the complete
+        // camera profile when its scalar values match the requested tuning.
+        if (source_noise && source_noise->NumFunctions() > 1 &&
+            source_noise->NoiseFunction(0).Scale() == tuning_info->noise_scale &&
+            source_noise->NoiseFunction(0).Offset() == tuning_info->noise_offset)
+        {
+            negative->SetNoiseProfile(*source_noise);
+        }
+        else if ( tuning_info->noise_scale > 0 )
         {
             std::vector<dng_noise_function> noiseFunctions;
             noiseFunctions.push_back( dng_noise_function ( tuning_info->noise_scale, tuning_info->noise_offset ) );
@@ -1643,14 +1656,15 @@ bool gpr_convert_dng_to_dng(const gpr_allocator*    allocator,
     inp_dng_stream.Put( inp_dng_buffer->buffer, inp_dng_buffer->size );
     inp_dng_stream.SetReadPosition(0);
     
-    if( read_dng( allocator, &inp_dng_stream, &raw_buffer, NULL ) == false )
+    dng_noise_profile source_noise;
+    if( read_dng( allocator, &inp_dng_stream, &raw_buffer, NULL, NULL, NULL, NULL, &source_noise ) == false )
     {
         return false;
     }
     
     dng_memory_stream out_dng_stream( gDefaultDNGMemoryAllocator );
     
-    if (!write_dng( allocator, &out_dng_stream, &raw_buffer, false, NULL, parameters )) return false;
+    if (!write_dng( allocator, &out_dng_stream, &raw_buffer, false, NULL, parameters, -1, &source_noise )) return false;
     
     if (!write_dngstream_to_buffer( &out_dng_stream, out_dng_buffer, allocator->Alloc, allocator->Free )) return false;
     
@@ -1768,14 +1782,15 @@ bool gpr_convert_dng_to_gpr_with_quality(const gpr_allocator*    allocator,
     inp_dng_stream.Put( inp_dng_buffer->buffer, inp_dng_buffer->size );
     inp_dng_stream.SetReadPosition(0);
     
-    if( read_dng( allocator, &inp_dng_stream, &raw_buffer, NULL, NULL ) == false )
+    dng_noise_profile source_noise;
+    if( read_dng( allocator, &inp_dng_stream, &raw_buffer, NULL, NULL, NULL, NULL, &source_noise ) == false )
     {
         return false;
     }
     
     dng_memory_stream out_gpr_stream( gDefaultDNGMemoryAllocator );
     
-    if (!write_dng( allocator, &out_gpr_stream, &raw_buffer, true, NULL, parameters, int(quality) )) return false;
+    if (!write_dng( allocator, &out_gpr_stream, &raw_buffer, true, NULL, parameters, int(quality), &source_noise )) return false;
     
     if (!write_dngstream_to_buffer( &out_gpr_stream, out_gpr_buffer, allocator->Alloc, allocator->Free )) return false;
     
@@ -1884,14 +1899,15 @@ bool gpr_convert_gpr_to_dng(const gpr_allocator*    allocator,
     inp_gpr_stream.Put( inp_gpr_buffer->buffer, inp_gpr_buffer->size );
     inp_gpr_stream.SetReadPosition(0);
     
-    if( read_dng( allocator, &inp_gpr_stream, &raw_buffer, &vc5_buffer, NULL ) == false )
+    dng_noise_profile source_noise;
+    if( read_dng( allocator, &inp_gpr_stream, &raw_buffer, &vc5_buffer, NULL, NULL, NULL, &source_noise ) == false )
     {
         return false;
     }
     
     dng_memory_stream out_dng_stream( gDefaultDNGMemoryAllocator );
     
-    if (!write_dng( allocator, &out_dng_stream, &raw_buffer, false, NULL, parameters )) return false;
+    if (!write_dng( allocator, &out_dng_stream, &raw_buffer, false, NULL, parameters, -1, &source_noise )) return false;
     
     if (!write_dngstream_to_buffer( &out_dng_stream, out_dng_buffer, allocator->Alloc, allocator->Free )) return false;
     

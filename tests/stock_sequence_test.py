@@ -6,10 +6,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 import raw_media
+import raw_sequence
 import stock_mov
 import stock_sequence
 import stock_still
@@ -21,11 +23,13 @@ class Sequence(unittest.TestCase):
     def test_payloads_native_interchange_and_rejections(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);inputs=[]
+            # Even, non-eight-aligned rows are valid in GVID v3 (including X2D).
+            height=98
             for index in range(3):
                 raw=root/f'{index}.raw'
-                ((np.arange(128*96,dtype=np.uint32)*73+index*997)%16384).astype('<u2').tofile(raw)
+                ((np.arange(128*height,dtype=np.uint32)*73+index*997)%16384).astype('<u2').tofile(raw)
                 gpr=root/f'{index}.gpr'
-                stock_still.encode(raw,metadata(),3,args.sdk,gpr);inputs.append(gpr)
+                stock_still.encode(raw,metadata(height=height),3,args.sdk,gpr);inputs.append(gpr)
             clip=root/'sequence.gvid'
             report=stock_sequence.pack(inputs,clip,3,fps_num=30000,fps_den=1001)
             self.assertFalse(report['reencoded'])
@@ -56,6 +60,12 @@ class Sequence(unittest.TestCase):
             self.assertFalse((root/'geometry.gvid').exists())
             for rate in ((0,1),(241,1),(24,0)):
                 with self.assertRaises(ValueError):stock_sequence.pack(inputs,root/'rate.gvid',3,fps_num=rate[0],fps_den=rate[1])
+            dummy_dng=root/'dummy.dng';dummy_dng.write_bytes(b'')
+            for bad_dims in ((128,97),(16386,96),(16384,8194)):
+                bad_meta=metadata(width=bad_dims[0],height=bad_dims[1])
+                with mock.patch.object(raw_media,'extract',return_value=bad_meta):
+                    with self.assertRaises(ValueError):raw_sequence.convert([dummy_dng],root/'bad-out',args.sdk)
+                self.assertFalse((root/'bad-out').exists())
 
 
 if __name__=='__main__':
