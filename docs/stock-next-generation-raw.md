@@ -76,3 +76,18 @@ To rerun, install NumPy and the Zstandard shared library and supply a tightly pa
 ```sh
 python3 tools/benchmark_bayer_lossless.py --width 4096 --height 3072 frame.raw
 ```
+
+## Twelve-hour implementation plan
+
+Use one developer-day to qualify the existing still and video paths and decide which extension deserves implementation first. Time boxes are engineering estimates. Use the existing GoPro stills and X2D sequence throughout, keeping private source images local.
+
+| Elapsed hours | Work | Evidence required at handoff |
+|---|---|---|
+| 0–1 | Restore the release build and exercise the current compatibility checks. | Record the tested revision, SDK test count and hosted jobs that pass or fail. Preserve the legacy GPR and GVID fixtures. |
+| 1–3 | Trace camera calibration through original metadata, capture, editable DNG/GPR export and native SDK conversion. Include CFA, black/white levels, color matrices, white balance and per-plane noise. | Produce a field-by-field comparison for a GoPro and an X2D input. Distinguish absent source fields from lost fields. Add a regression fixture for each confirmed loss. |
+| 3–6 | Replay a fixed 50-frame X2D sequence at candidate crops and stock Q3/Q4. Decode each output and compare the same pixels against a matched uncompressed reference. | Record geometry, frame IDs, bits/sample and per-channel error in shadows, midtones and highlights. Repeat the comparison after the same exposure lift and white balance. Retain difficult frames for inspection. |
+| 6–8 | Render a neutral reference and one versioned creator look from the same decoded sequence. Export a ProRes viewing copy with FFmpeg. | Save the recipe, color space, tool versions and render tolerances. Repeat the render, verify frame count and timestamps, and compare frame-to-frame errors with the reference for flicker. |
+| 8–10 | Replay the most promising modes on Raspberry Pi 5 with capture queues and storage enabled. | Report frame count, sustained fps, p50/p95 frame times, file size, peak memory and dropped frames with the board and storage configuration. Compare against 41.7 ms/frame for 24 fps. Label results as replay. |
+| 10–12 | Rerun old-reader/new-writer and new-reader/old-writer checks, package the SDK, and repeat the documented workflow from a clean install. | Attach a reproducible command and result for each supported mode. Record outstanding failures and select the next change using measured fidelity, speed and compatibility. |
+
+At hour 3, prioritize any loss of source calibration before judging creative renders. At hour 6, select the Pi candidates using the measured rate and error. If full-resolution throughput misses the target, qualify a crop or lower-resolution mode and keep the full-resolution measurement. At hour 12, qualify only the paths actually exercised. Sensor readout, lens calibration and sustained recording on an X2D require separate hardware measurements.
