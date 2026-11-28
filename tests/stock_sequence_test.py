@@ -21,11 +21,13 @@ class Sequence(unittest.TestCase):
     def test_payloads_native_interchange_and_rejections(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);inputs=[]
+            # Even, non-eight-aligned rows are valid in GVID v3 (including X2D).
+            height=98
             for index in range(3):
                 raw=root/f'{index}.raw'
-                ((np.arange(128*96,dtype=np.uint32)*73+index*997)%16384).astype('<u2').tofile(raw)
+                ((np.arange(128*height,dtype=np.uint32)*73+index*997)%16384).astype('<u2').tofile(raw)
                 gpr=root/f'{index}.gpr'
-                stock_still.encode(raw,metadata(),3,args.sdk,gpr);inputs.append(gpr)
+                stock_still.encode(raw,metadata(height=height),3,args.sdk,gpr);inputs.append(gpr)
             clip=root/'sequence.gvid'
             report=stock_sequence.pack(inputs,clip,3,fps_num=30000,fps_den=1001)
             self.assertFalse(report['reencoded'])

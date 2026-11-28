@@ -224,3 +224,39 @@ The broader Release configuration with native preview enabled also passed
 10/10 CTest entries on M5; this guards existing preview/capture interactions.
 The installed package contains the crop helper and this document. No sanitizer
 run or Pi/camera validation was performed for this candidate.
+
+## Full-frame editable export through the still-sequence CLI
+
+A real Adobe-converted X2D DNG (11664 × 8750, RGGB16, SHA-256
+`8bb6f7af53f124d46881416d7f6a6bb3aeabb47f96215cead1ad8d5cfb96ecaa`)
+passed the single-frame still → GVID v3 → editable GPR and DNG workflow.
+The standalone sequence packer previously rejected this frame after encoding
+because it applied v2 geometry limits. It now uses the same geometry check as
+the Python v3 reader. No crop was applied.
+
+| Preset | VC-5 bits per Bayer sample | Decoded mosaic RMSE (16-bit counts) |
+|---|---:|---:|
+| Q3 | 1.338 | 269.13 |
+| Q4 | 1.781 | 220.55 |
+
+For each preset, the independent TIFF decode of the source mosaic matched the
+SHA-256 of the encoder input. RMSE compares that mosaic to the exported DNG
+over all pixels, before black-level subtraction. Both exports retained all 52
+image and 23 EXIF records carried by the typed metadata path, including all
+three noise scale/offset pairs. The input had zero retained GPS records. The
+comparison covers the supported typed records rather than opaque private data
+or the source preview. These are single-frame fidelity and size measurements.
+
+To repeat on a locally held X2D Bayer DNG, set `INPUT` to the DNG path and
+`BUILD` to the raw-video-sdk build directory. Run from the repository root in
+a directory tree where the two output directories do not already exist.
+
+```sh
+for quality in 3 4; do
+  python3 tools/raw_sequence.py "$INPUT" --sample-bits 16 --quality "$quality" \
+    --sdk "$BUILD/source/app/gpr_tools/gpr_tools" --output "x2d-q$quality" || exit 1
+  python3 tools/stock_video.py extract "x2d-q$quality/sequence.gvid" \
+    --decoder "$BUILD/source/app/stock_video/stock_video" \
+    --out-dir "x2d-q$quality/editable" --editable both || exit 1
+done
+```

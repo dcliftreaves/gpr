@@ -28,6 +28,12 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def valid_v3_geometry(width, height):
+    return (0 < width <= 16384 and 0 < height <= 16384
+            and width * height <= 128 * 1024 * 1024
+            and width % 2 == height % 2 == 0)
+
+
 def read_header(f):
     data = f.read(CLIP.size)
     if len(data) != CLIP.size:
@@ -37,7 +43,7 @@ def read_header(f):
         raise ValueError("unsupported GVID profile (requires stock VC-5 v2/v3)")
     if version == 2 and (bayer, bits, fs, reserved) != (b"RGGB", 14, 32, bytes(20)):
         raise ValueError("unsupported GVID v2 profile")
-    geometry = (0 < w <= 16384 and 0 < h <= 16384 and w*h <= 128*1024*1024 and w % 2 == h % 2 == 0)
+    geometry = valid_v3_geometry(w, h)
     if version == 2:
         geometry = (0 < w <= 8192 and 0 < h <= 6144 and w % 8 == h % 8 == 0)
     if not (geometry
