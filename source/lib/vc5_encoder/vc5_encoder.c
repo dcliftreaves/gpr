@@ -212,17 +212,24 @@ static CODEC_ERROR vc5_encoder_encode(const vc5_encoder_parameters*   encoding_p
     parameters.decompositor = DecomposeFields;
 #endif
     
-    vc5_buffer->buffer = encoding_parameters->mem_alloc( max_vc5_buffer_size );
+    size_t initial_vc5_buffer_size = raw_buffer->size / 6 + buffer_margin;
+    if (initial_vc5_buffer_size > max_vc5_buffer_size) {
+        initial_vc5_buffer_size = max_vc5_buffer_size;
+    }
+
+    vc5_buffer->buffer = encoding_parameters->mem_alloc( initial_vc5_buffer_size );
     if (vc5_buffer->buffer == NULL)
     {
         return CODEC_ERROR_OUTOFMEMORY;
     }
     
-    // Open a stream to the output file
-    error = CreateStreamBuffer(&bitstream_file, vc5_buffer->buffer, max_vc5_buffer_size );
+    // Open a growable stream up to max_vc5_buffer_size so large frames do not over-reserve RAM.
+    error = CreateGrowableStreamBuffer(&bitstream_file, vc5_buffer->buffer, initial_vc5_buffer_size,
+                                       max_vc5_buffer_size, parameters.allocator.Alloc, parameters.allocator.Free);
     if (error != CODEC_ERROR_OKAY) {
         return error;
     }
+    bitstream_file.location.memory.heap_owned = 1;
     
     RGB_IMAGE rgb_image;
     InitRGBImage(&rgb_image);
@@ -231,6 +238,7 @@ static CODEC_ERROR vc5_encoder_encode(const vc5_encoder_parameters*   encoding_p
     // A thumbnail is optional. Generating one for a NULL recipient both
     // wastes frame time and leaves its allocation without an owner.
     error = EncodeImage(&image, &bitstream_file, rgb_buffer ? &rgb_image : NULL, &parameters);
+    vc5_buffer->buffer = bitstream_file.location.memory.buffer;
     if (error != CODEC_ERROR_OKAY) {
         return error;
     }

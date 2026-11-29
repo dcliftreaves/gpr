@@ -67,6 +67,7 @@ int32_t gpr_tuning_info_get_dgain_saturation_level(const gpr_tuning_info* x, GPR
 void gpr_tuning_info_set_defaults( gpr_tuning_info* x )
 {
     memset(&x->warp,0,sizeof(x->warp));
+    memset(&x->noise_profile,0,sizeof(x->noise_profile));
     x->baseline_exposure=0; x->baseline_noise=1; x->baseline_sharpness=1;
     x->noise_scale=0; x->noise_offset=0;
     x->warp_red_coefficient=0; x->warp_blue_coefficient=0;
@@ -114,6 +115,42 @@ int gpr_warp_rectilinear_is_ca_only( const gpr_warp_rectilinear* x )
             return 0;
     }
 
+    return 1;
+}
+
+int gpr_noise_profile_is_valid( const gpr_noise_profile* noise )
+{
+    if (!noise || noise->planes == 0 || noise->planes > GPR_NOISE_MAX_PLANES)
+        return 0;
+    for (uint32_t p = 0; p < noise->planes; ++p) {
+        if (!isfinite(noise->scale[p]) || !isfinite(noise->offset[p]) ||
+            noise->scale[p] <= 0.0 || noise->offset[p] < 0.0)
+            return 0;
+    }
+    return 1;
+}
+
+void gpr_frame_calibration_v2_set_defaults( gpr_frame_calibration_v2* cal )
+{
+    if (!cal) return;
+    memset(cal, 0, sizeof(*cal));
+    cal->struct_size = (uint32_t)sizeof(*cal);
+    cal->version = GPR_CALIBRATION_V2_VERSION;
+    cal->analog_gain = 1.0f;
+    cal->digital_gain = 1.0f;
+}
+
+int gpr_frame_calibration_v2_is_valid( const gpr_frame_calibration_v2* cal )
+{
+    if (!cal || cal->struct_size != (uint32_t)sizeof(*cal) || cal->version != GPR_CALIBRATION_V2_VERSION)
+        return 0;
+    if (!isfinite(cal->analog_gain) || cal->analog_gain <= 0.0f ||
+        !isfinite(cal->digital_gain) || cal->digital_gain <= 0.0f)
+        return 0;
+    if (cal->noise_profile.planes != 0 && !gpr_noise_profile_is_valid(&cal->noise_profile))
+        return 0;
+    if (cal->profile_id[sizeof(cal->profile_id) - 1] != '\0')
+        return 0;
     return 1;
 }
 

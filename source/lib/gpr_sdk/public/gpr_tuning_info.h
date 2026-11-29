@@ -127,6 +127,33 @@
     } gpr_gain_map;
 
 #define GPR_WARP_MAX_PLANES 3
+#define GPR_NOISE_MAX_PLANES 4
+#define GPR_CALIBRATION_V2_VERSION 2
+
+    typedef struct
+    {
+        uint32_t    planes;                             // 0 = unset/legacy scalar; 1..4 = per-plane DNG NoiseProfile
+        double      scale[GPR_NOISE_MAX_PLANES];
+        double      offset[GPR_NOISE_MAX_PLANES];
+    } gpr_noise_profile;
+
+    /* Sized, versioned frame calibration structure for live camera adapters. */
+    typedef struct
+    {
+        uint32_t            struct_size;                // Must equal sizeof(gpr_frame_calibration_v2)
+        uint32_t            version;                    // GPR_CALIBRATION_V2_VERSION
+        uint64_t            sequence_number;            // Hardware sensor frame sequence counter
+        uint64_t            sensor_timestamp_ns;        // Monotonic sensor start-of-exposure timestamp
+        uint64_t            exposure_time_ns;           // Actual exposure duration in nanoseconds
+        float               analog_gain;
+        float               digital_gain;
+        float               aperture_fnumber;
+        float               focal_length_mm;
+        float               focus_distance_m;
+        int32_t             sensor_temp_millic;
+        gpr_noise_profile   noise_profile;
+        char                profile_id[64];             // Null-terminated camera/lens calibration ID
+    } gpr_frame_calibration_v2;
 
     // Full-fidelity representation of a DNG OpcodeList3 WarpRectilinear opcode:
     // r_src = r * (k0 + k1*r^2 + k2*r^4 + k3*r^6) + tangential terms, with r
@@ -173,12 +200,17 @@
         /* Appended in fork 0.2: retain the full measured optical calibration. */
         gpr_warp_rectilinear    warp;
         double baseline_exposure, baseline_noise, baseline_sharpness;
+        /* Appended in nextgen: per-plane sensor noise profile for native capture callers. */
+        gpr_noise_profile       noise_profile;
     } gpr_tuning_info;
 
     int32_t gpr_tuning_info_get_dgain_saturation_level(const gpr_tuning_info* x, GPR_RAW_CHANNEL channel);
 
     int gpr_warp_rectilinear_is_valid(const gpr_warp_rectilinear *warp);
     int gpr_warp_rectilinear_is_ca_only(const gpr_warp_rectilinear *warp);
+    int gpr_noise_profile_is_valid(const gpr_noise_profile *noise);
+    void gpr_frame_calibration_v2_set_defaults(gpr_frame_calibration_v2 *cal);
+    int gpr_frame_calibration_v2_is_valid(const gpr_frame_calibration_v2 *cal);
 
     void gpr_tuning_info_set_defaults( gpr_tuning_info* x );
 

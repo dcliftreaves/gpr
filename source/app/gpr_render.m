@@ -64,8 +64,22 @@ int main(int argc, const char **argv) {
             CIContext *context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
             NSData *data = [context TIFFRepresentationOfImage:image format:kCIFormatRGBA16
                                                   colorSpace:space options:@{}];
+            uint16_t maxRgb = 0;
+            CIFilter *maxFilter = [CIFilter filterWithName:@"CIAreaMaximum"
+                                       withInputParameters:@{kCIInputImageKey:image,
+                                                             kCIInputExtentKey:[CIVector vectorWithCGRect:image.extent]}];
+            if (maxFilter.outputImage) {
+                uint16_t px[4] = {0, 0, 0, 0};
+                [context render:maxFilter.outputImage toBitmap:px rowBytes:sizeof(px)
+                         bounds:CGRectMake(0, 0, 1, 1) format:kCIFormatRGBA16 colorSpace:space];
+                maxRgb = px[0] > px[1] ? px[0] : px[1];
+                if (px[2] > maxRgb) maxRgb = px[2];
+            }
             CGColorSpaceRelease(space);
             if (!data.length) return fail(@"RAW rendering failed");
+            if (maxRgb == 0) {
+                fprintf(stderr, "gpr_render: warning: rendered RGB output is all zeros (check DNG sample_bits vs camera BlackLevel profile)\n");
+            }
             // Rendering must succeed before creating an exclusive output name.
             int fd = open(argv[2], O_WRONLY|O_CREAT|O_EXCL, 0666);
             if (fd < 0) return fail(@"cannot exclusively create output");
@@ -92,7 +106,8 @@ int main(int argc, const char **argv) {
                 @"neutral_temperature":@(raw.neutralTemperature), @"neutral_tint":@(raw.neutralTint),
                 @"lens_correction_supported":@(raw.lensCorrectionSupported),
                 @"lens_correction_enabled":@(raw.lensCorrectionEnabled),
-                @"global_tone_amount":@0, @"local_tone_amount":@0, @"draft":@NO
+                @"global_tone_amount":@0, @"local_tone_amount":@0, @"draft":@NO,
+                @"max_rgb":@(maxRgb)
             };
             NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingSortedKeys error:NULL];
             if (!json) { unlink(argv[2]); return fail(@"failed serializing renderer receipt"); }

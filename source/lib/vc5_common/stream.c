@@ -188,6 +188,9 @@ CODEC_ERROR PutWord(STREAM *stream, BITWORD word)
 
 	case STREAM_TYPE_MEMORY:
         {
+            CODEC_ERROR grow_err = EnsureStreamCapacity(stream, sizeof(word));
+            if (grow_err != CODEC_ERROR_OKAY)
+                return grow_err;
             uint8_t* buffer = (uint8_t *)stream->location.memory.buffer + stream->byte_count;
             
             memcpy(buffer, &word, sizeof(word));            
@@ -221,7 +224,12 @@ CODEC_ERROR PutByte(STREAM *stream, uint8_t byte)
 		break;
 
 	case STREAM_TYPE_MEMORY:
+	{
+		CODEC_ERROR grow_err = EnsureStreamCapacity(stream, 1);
+		if (grow_err != CODEC_ERROR_OKAY)
+			return grow_err;
 		((uint8_t *)stream->location.memory.buffer)[stream->byte_count] = byte;
+	}
 		break;
 
 	default:
@@ -354,6 +362,59 @@ CODEC_ERROR CreateStreamBuffer(STREAM *stream, void *buffer, size_t size)
 	// Clear the number of bytes written to the stream
 	stream->byte_count = 0;
     
+	return CODEC_ERROR_OKAY;
+}
+
+CODEC_ERROR CreateGrowableStreamBuffer(STREAM *stream, void *buffer, size_t size, size_t max_size,
+                                       void *(*alloc_fn)(size_t), void (*free_fn)(void *))
+{
+	CODEC_ERROR error = CreateStreamBuffer(stream, buffer, size);
+	if (error != CODEC_ERROR_OKAY) {
+		return error;
+	}
+	stream->location.memory.max_size = max_size;
+	stream->location.memory.alloc_fn = alloc_fn;
+	stream->location.memory.free_fn = free_fn;
+	stream->location.memory.heap_owned = 0;
+	return CODEC_ERROR_OKAY;
+}
+
+CODEC_ERROR EnsureStreamCapacity(STREAM *stream, size_t additional_bytes)
+{
+	if (!stream || stream->type != STREAM_TYPE_MEMORY) {
+		return CODEC_ERROR_OKAY;
+	}
+	if (additional_bytes <= stream->location.memory.size - stream->byte_count) {
+		return CODEC_ERROR_OKAY;
+	}
+	if (!stream->location.memory.alloc_fn || stream->location.memory.max_size == 0) {
+		return CODEC_ERROR_OUTOFMEMORY;
+	}
+	if (additional_bytes > stream->location.memory.max_size - stream->byte_count) {
+		return CODEC_ERROR_OUTOFMEMORY;
+	}
+	size_t required = stream->byte_count + additional_bytes;
+	size_t new_size = stream->location.memory.size ? stream->location.memory.size : 4096;
+	while (new_size < required) {
+		if (new_size > stream->location.memory.max_size / 2) {
+			new_size = stream->location.memory.max_size;
+			break;
+		}
+		new_size *= 2;
+	}
+	void *new_buf = stream->location.memory.alloc_fn(new_size);
+	if (!new_buf) {
+		return CODEC_ERROR_OUTOFMEMORY;
+	}
+	if (stream->byte_count > 0 && stream->location.memory.buffer) {
+		memcpy(new_buf, stream->location.memory.buffer, stream->byte_count);
+	}
+	if (stream->location.memory.heap_owned && stream->location.memory.free_fn && stream->location.memory.buffer) {
+		stream->location.memory.free_fn(stream->location.memory.buffer);
+	}
+	stream->location.memory.buffer = new_buf;
+	stream->location.memory.size = new_size;
+	stream->location.memory.heap_owned = 1;
 	return CODEC_ERROR_OKAY;
 }
 

@@ -1660,13 +1660,14 @@ static void *EncodeChannelThread(void *arg)
         uint8_t *cursor = thread->band_workspace;
         for (int stage=0; stage<MAX_WAVELET_COUNT; stage++) {
             WAVELET *wavelet = encoder.transform[thread->channel_number].wavelet[stage];
-            size_t capacity = ((size_t)wavelet->width * wavelet->height * 4 + 4096 + 63) & ~(size_t)63;
+            size_t init_cap = (((size_t)wavelet->width * wavelet->height / 2 + 4096 + 63) & ~(size_t)63);
+            size_t max_cap = (((size_t)wavelet->width * wavelet->height * 4 + 4096 + 63) & ~(size_t)63);
             for (int band=1; band<MAX_BAND_COUNT; band++) {
-                CreateStreamBuffer(&row_bytes[stage][band], cursor, capacity);
+                CreateGrowableStreamBuffer(&row_bytes[stage][band], cursor, init_cap, max_cap, malloc, free);
                 InitBitstream(&row_bits[stage][band]);
                 AttachBitstream(&row_bits[stage][band], &row_bytes[stage][band]);
                 encoder.row_stream[stage][band] = &row_bits[stage][band];
-                cursor += capacity;
+                cursor += init_cap;
             }
         }
     }
@@ -1838,7 +1839,7 @@ CODEC_ERROR EncodeMultipleChannels(ENCODER *encoder, const UNPACKED_IMAGE *image
                 size_t capacity = 0;
                 for (int stage=0; stage<MAX_WAVELET_COUNT; stage++) {
                     WAVELET *wavelet = encoder->transform[thread[channel_index].channel_number].wavelet[stage];
-                    capacity += (((size_t)wavelet->width * wavelet->height * 4 + 4096 + 63) & ~(size_t)63) * 3;
+                    capacity += (((size_t)wavelet->width * wavelet->height / 2 + 4096 + 63) & ~(size_t)63) * 3;
                 }
                 thread[channel_index].band_workspace = gpr_aligned_alloc(encoder->allocator, capacity);
                 if (!thread[channel_index].band_workspace) { parallel_ok = 0; break; }
@@ -1894,14 +1895,23 @@ CODEC_ERROR EncodeMultipleChannels(ENCODER *encoder, const UNPACKED_IMAGE *image
                     codec->subband_number = 0;
                     // All channel bytes are now in the final stream. Retire
                     // its encoded bands before appending the next channel.
+                    for (int stage=0; stage<MAX_WAVELET_COUNT; stage++) {
+                        for (int band=1; band<MAX_BAND_COUNT; band++) {
+                            if (thread[channel_index].row_bytes[stage][band].location.memory.heap_owned) {
+                                free(thread[channel_index].row_bytes[stage][band].location.memory.buffer);
+                                thread[channel_index].row_bytes[stage][band].location.memory.buffer = NULL;
+                                thread[channel_index].row_bytes[stage][band].location.memory.heap_owned = 0;
+                            }
+                        }
+                    }
                     gpr_aligned_free(encoder->allocator,thread[channel_index].band_workspace);
                     thread[channel_index].band_workspace=NULL;
                     continue;
                 }
-                if (size > output_stream->location.memory.size - output_stream->byte_count)
+                error = EnsureStreamCapacity(output_stream, size);
+                if (error != CODEC_ERROR_OKAY)
                 {
                     parallel_ok = 0;
-                    error = CODEC_ERROR_OUTOFMEMORY;
                     break;
                 }
                 memcpy((uint8_t *)output_stream->location.memory.buffer + output_stream->byte_count,
@@ -1917,6 +1927,15 @@ CODEC_ERROR EncodeMultipleChannels(ENCODER *encoder, const UNPACKED_IMAGE *image
 
         for (channel_index = 0; channel_index < channel_count; channel_index++)
         {
+            for (int stage=0; stage<MAX_WAVELET_COUNT; stage++) {
+                for (int band=1; band<MAX_BAND_COUNT; band++) {
+                    if (thread[channel_index].row_bytes[stage][band].location.memory.heap_owned) {
+                        free(thread[channel_index].row_bytes[stage][band].location.memory.buffer);
+                        thread[channel_index].row_bytes[stage][band].location.memory.buffer = NULL;
+                        thread[channel_index].row_bytes[stage][band].location.memory.heap_owned = 0;
+                    }
+                }
+            }
             gpr_aligned_free(encoder->allocator, thread[channel_index].scratch);
             gpr_aligned_free(encoder->allocator, thread[channel_index].band_workspace);
             if (thread[channel_index].output != NULL)
@@ -2870,7 +2889,8 @@ CODEC_ERROR EncodeHighpassBand(ENCODER *encoder, WAVELET *wavelet, int band, int
         if (stream->count) PutBuffer(stream);
         STREAM *destination = stream->stream;
         size_t bytes = prepared->stream->byte_count;
-        if (bytes > destination->location.memory.size - destination->byte_count) return CODEC_ERROR_OUTOFMEMORY;
+        error = EnsureStreamCapacity(destination, bytes);
+        if (error != CODEC_ERROR_OKAY) return error;
         memcpy((uint8_t *)destination->location.memory.buffer + destination->byte_count,
             prepared->stream->location.memory.buffer, bytes);
         destination->byte_count += bytes;
@@ -3014,6 +3034,20 @@ static CODEC_ERROR EncodeHighpassIncremental(BITSTREAM *stream, ENCODER_CODESET 
 	uint32_t count = pending ? *pending : 0;
 	for (row = 0; row < height; row++)
 	{
+		size_t written_so_far = (size_t)(stream_buffer - stream_buffer_orig);
+		size_t row_worst = (size_t)width * 4 + 64;
+		if (bit_stream->byte_count + written_so_far + row_worst > bit_stream->location.memory.size) {
+			bit_stream->byte_count += written_so_far;
+			error = EnsureStreamCapacity(bit_stream, row_worst);
+			if (error != CODEC_ERROR_OKAY) {
+				stream->count = occupied;
+				stream->buffer = (uint32_t)(accumulator << (32 - occupied));
+				if (pending) *pending = count;
+				return error;
+			}
+			stream_buffer = (uint8_t *)bit_stream->location.memory.buffer + bit_stream->byte_count;
+			stream_buffer_orig = stream_buffer;
+		}
 		uint32_t index = 0;			// Start at the beginning of the row
 
 		// Search the row for runs of zeros and nonzero values

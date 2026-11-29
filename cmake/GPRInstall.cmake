@@ -22,7 +22,7 @@ foreach(pair common:common vc5_common:codec_common vc5_encoder:encoder vc5_decod
 endforeach()
 if(TARGET gpr_gvid)
   set(GPR_PACKAGE_NEEDS_ZLIB ON)
-  install(FILES source/lib/gpr_video/gpr_gvid.h source/lib/gpr_video/gpr_gvid_reader.h
+  install(FILES source/lib/gpr_video/gpr_gvid.h source/lib/gpr_video/gpr_gvid_reader.h source/lib/gpr_video/gpr_bayer_lossless.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gpr)
 endif()
 if(TARGET gpr_video)
@@ -73,7 +73,7 @@ foreach(app gpr_tools vc5_encoder_app vc5_decoder_app gpr_capture_app gpr_previe
 endforeach()
 install(FILES tools/stock_video.py tools/raw_media.py tools/stock_crop.py tools/stock_still.py tools/stock_mov.py tools/stock_prores.py tools/stock_preview.py
   tools/stock_cnn_models.py tools/stock_cnn_metadata.py tools/stock_coreml.py tools/stock_metal.py tools/stock_native.py tools/stock_sequence.py tools/stock_upres.py DESTINATION ${CMAKE_INSTALL_DATADIR}/gpr/tools)
-install(FILES tools/raw_sequence.py tools/qualify_raw_video.py DESTINATION ${CMAKE_INSTALL_DATADIR}/gpr/tools)
+install(FILES tools/raw_sequence.py tools/qualify_raw_video.py tools/stock_look.py DESTINATION ${CMAKE_INSTALL_DATADIR}/gpr/tools)
 install(FILES tools/stock_av.py DESTINATION ${CMAKE_INSTALL_DATADIR}/gpr/tools)
 install(FILES tools/ffmpeg_stock/build.py tools/ffmpeg_stock/gpr_stock.c
   DESTINATION ${CMAKE_INSTALL_DATADIR}/gpr/tools/ffmpeg_stock)

@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
-add_library(gpr_gvid STATIC gpr_gvid.c gpr_gvid_reader.cpp)
+add_library(gpr_gvid STATIC gpr_gvid.c gpr_gvid_reader.cpp gpr_bayer_lossless.c)
 target_compile_features(gpr_gvid PRIVATE cxx_std_11)
 target_include_directories(gpr_gvid PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/gpr>)

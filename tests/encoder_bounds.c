@@ -48,7 +48,7 @@ static void invalid(void) {
      * output storage, while unaligned input begins with bounded aligned scratch. */
     p.mem_alloc=deny;calls=0;
     REQUIRE(vc5_encoder_process(&p,&input,&output,NULL)==CODEC_ERROR_OUTOFMEMORY && calls==1);
-    REQUIRE(request_size==sizeof(bytes)+sizeof(bytes)/2+1024*1024);
+    REQUIRE(request_size==sizeof(bytes)/6+1024*1024);
     input.buffer=bytes+1;input.size=sizeof(bytes);calls=0;
     REQUIRE(vc5_encoder_process(&p,&input,&output,NULL)==CODEC_ERROR_OUTOFMEMORY && calls==1);
     REQUIRE(request_size==sizeof(bytes)+63+sizeof(void *));
