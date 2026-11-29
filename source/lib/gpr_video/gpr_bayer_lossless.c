@@ -136,8 +136,10 @@ static inline unsigned rice_k(uint32_t acc, uint32_t cnt) {
 typedef struct {
     const uint16_t *src;
     uint16_t *dst;
+    const uint16_t *lut;
     uint32_t width;
     uint32_t height;
+    uint32_t input_bits;
     uint32_t sample_bits;
     unsigned phase;
     uint8_t *buf;
@@ -149,33 +151,57 @@ typedef struct {
 
 static void *encode_plane_worker(void *arg) {
     plane_task *t = (plane_task *)arg;
-    const uint32_t mask = (t->sample_bits == 16) ? 0xFFFFU : ((1U << t->sample_bits) - 1U);
+    const uint32_t in_mask = (t->input_bits == 16) ? 0xFFFFU : ((1U << t->input_bits) - 1U);
     const int32_t half = (int32_t)(1U << (t->sample_bits - 1));
     const int32_t range = (int32_t)(1U << t->sample_bits);
     const uint32_t y0 = (t->phase >> 1) & 1U;
     const uint32_t x0 = t->phase & 1U;
+    const uint32_t pw = (t->width - x0 + 1U) / 2U;
+
+    uint16_t *prev_row = t->lut ? (uint16_t *)malloc(pw * sizeof(uint16_t)) : NULL;
+    uint16_t *curr_row = t->lut ? (uint16_t *)malloc(pw * sizeof(uint16_t)) : NULL;
+    if (t->lut && (!prev_row || !curr_row)) {
+        free(prev_row); free(curr_row);
+        t->status = GPR_BL_NOMEM;
+        return NULL;
+    }
 
     bl_writer w = { t->buf, t->cap, 0, 0, 0, 0 };
     uint32_t acc = 32, cnt = 1;
+    int has_prev = 0;
 
     for (uint32_t y = y0; y < t->height; y += 2) {
         const uint16_t *row = t->src + (size_t)y * t->width;
         const uint16_t *row_up = (y >= 2) ? (t->src + (size_t)(y - 2) * t->width) : NULL;
-        for (uint32_t x = x0; x < t->width; x += 2) {
-            uint32_t raw_val = row[x];
-            if (t->sample_bits < 16 && (raw_val & ~mask)) {
+        uint32_t px = 0;
+        for (uint32_t x = x0; x < t->width; x += 2, ++px) {
+            uint32_t src_val = row[x];
+            if (t->input_bits < 16 && (src_val & ~in_mask)) {
+                free(prev_row); free(curr_row);
                 t->status = GPR_BL_BAD_ARG;
                 return NULL;
             }
+            uint32_t val = t->lut ? t->lut[src_val] : src_val;
             int32_t pred;
-            if (!row_up) {
-                pred = (x >= 2) ? (int32_t)row[x - 2] : 0;
-            } else if (x < 2) {
-                pred = (int32_t)row_up[x];
+            if (t->lut) {
+                curr_row[px] = (uint16_t)val;
+                if (!has_prev) {
+                    pred = (px > 0) ? (int32_t)curr_row[px - 1] : 0;
+                } else if (px == 0) {
+                    pred = (int32_t)prev_row[0];
+                } else {
+                    pred = med_predict((int32_t)curr_row[px - 1], (int32_t)prev_row[px], (int32_t)prev_row[px - 1]);
+                }
             } else {
-                pred = med_predict((int32_t)row[x - 2], (int32_t)row_up[x], (int32_t)row_up[x - 2]);
+                if (!row_up) {
+                    pred = (x >= 2) ? (int32_t)row[x - 2] : 0;
+                } else if (x < 2) {
+                    pred = (int32_t)row_up[x];
+                } else {
+                    pred = med_predict((int32_t)row[x - 2], (int32_t)row_up[x], (int32_t)row_up[x - 2]);
+                }
             }
-            int32_t diff = (int32_t)raw_val - pred;
+            int32_t diff = (int32_t)val - pred;
             if (diff >= half) diff -= range;
             else if (diff < -half) diff += range;
 
@@ -188,14 +214,19 @@ static void *encode_plane_worker(void *arg) {
                 if (k > 0) bw_put(&w, u & ((1U << k) - 1U), k);
             } else {
                 bw_put(&w, (1U << BL_ESCAPE_LIMIT) - 1U, BL_ESCAPE_LIMIT);
-                bw_put(&w, raw_val, t->sample_bits);
+                bw_put(&w, val, t->sample_bits);
             }
             acc += u;
             cnt++;
             if (cnt >= 64) { acc >>= 1; cnt >>= 1; }
-            if (w.overflow) { t->status = GPR_BL_BUFFER_TOO_SMALL; return NULL; }
+            if (w.overflow) { free(prev_row); free(curr_row); t->status = GPR_BL_BUFFER_TOO_SMALL; return NULL; }
+        }
+        if (t->lut) {
+            uint16_t *tmp = prev_row; prev_row = curr_row; curr_row = tmp;
+            has_prev = 1;
         }
     }
+    free(prev_row); free(curr_row);
     bw_finish(&w);
     if (w.overflow) { t->status = GPR_BL_BUFFER_TOO_SMALL; return NULL; }
     t->size = w.pos;
@@ -210,44 +241,75 @@ static void *decode_plane_worker(void *arg) {
     const int32_t range = (int32_t)(1U << t->sample_bits);
     const uint32_t y0 = (t->phase >> 1) & 1U;
     const uint32_t x0 = t->phase & 1U;
+    const uint32_t pw = (t->width - x0 + 1U) / 2U;
+
+    uint16_t *prev_row = t->lut ? (uint16_t *)malloc(pw * sizeof(uint16_t)) : NULL;
+    uint16_t *curr_row = t->lut ? (uint16_t *)malloc(pw * sizeof(uint16_t)) : NULL;
+    if (t->lut && (!prev_row || !curr_row)) {
+        free(prev_row); free(curr_row);
+        t->status = GPR_BL_NOMEM;
+        return NULL;
+    }
 
     bl_reader r = { t->in_buf, t->size, 0, 0, 0, 0 };
     uint32_t acc = 32, cnt = 1;
+    int has_prev = 0;
 
     for (uint32_t y = y0; y < t->height; y += 2) {
         uint16_t *row = t->dst + (size_t)y * t->width;
         const uint16_t *row_up = (y >= 2) ? (t->dst + (size_t)(y - 2) * t->width) : NULL;
-        for (uint32_t x = x0; x < t->width; x += 2) {
+        uint32_t px = 0;
+        for (uint32_t x = x0; x < t->width; x += 2, ++px) {
             int32_t pred;
-            if (!row_up) {
-                pred = (x >= 2) ? (int32_t)row[x - 2] : 0;
-            } else if (x < 2) {
-                pred = (int32_t)row_up[x];
+            if (t->lut) {
+                if (!has_prev) {
+                    pred = (px > 0) ? (int32_t)curr_row[px - 1] : 0;
+                } else if (px == 0) {
+                    pred = (int32_t)prev_row[0];
+                } else {
+                    pred = med_predict((int32_t)curr_row[px - 1], (int32_t)prev_row[px], (int32_t)prev_row[px - 1]);
+                }
             } else {
-                pred = med_predict((int32_t)row[x - 2], (int32_t)row_up[x], (int32_t)row_up[x - 2]);
+                if (!row_up) {
+                    pred = (x >= 2) ? (int32_t)row[x - 2] : 0;
+                } else if (x < 2) {
+                    pred = (int32_t)row_up[x];
+                } else {
+                    pred = med_predict((int32_t)row[x - 2], (int32_t)row_up[x], (int32_t)row_up[x - 2]);
+                }
             }
             unsigned k = rice_k(acc, cnt);
             uint32_t q = br_unary_ones(&r);
-            uint32_t raw_val, u;
+            uint32_t val, u;
             if (q < BL_ESCAPE_LIMIT) {
                 uint32_t rem = br_get(&r, k);
                 u = (q << k) | rem;
                 int32_t diff = zigzag_decode(u);
-                raw_val = (uint32_t)(pred + diff) & mask;
+                val = (uint32_t)(pred + diff) & mask;
             } else {
-                raw_val = br_get(&r, t->sample_bits);
-                int32_t diff = (int32_t)raw_val - pred;
+                val = br_get(&r, t->sample_bits);
+                int32_t diff = (int32_t)val - pred;
                 if (diff >= half) diff -= range;
                 else if (diff < -half) diff += range;
                 u = zigzag_encode(diff);
             }
-            if (r.underflow) { t->status = GPR_BL_CORRUPT; return NULL; }
-            row[x] = (uint16_t)raw_val;
+            if (r.underflow) { free(prev_row); free(curr_row); t->status = GPR_BL_CORRUPT; return NULL; }
+            if (t->lut) {
+                curr_row[px] = (uint16_t)val;
+                row[x] = t->lut[val];
+            } else {
+                row[x] = (uint16_t)val;
+            }
             acc += u;
             cnt++;
             if (cnt >= 64) { acc >>= 1; cnt >>= 1; }
         }
+        if (t->lut) {
+            uint16_t *tmp = prev_row; prev_row = curr_row; curr_row = tmp;
+            has_prev = 1;
+        }
     }
+    free(prev_row); free(curr_row);
     if (r.pos != r.size || r.nbits >= 8) { t->status = GPR_BL_CORRUPT; return NULL; }
     if (r.nbits > 0 && (r.bitbuf & ((1ULL << r.nbits) - 1ULL)) != 0) {
         t->status = GPR_BL_CORRUPT;
@@ -258,8 +320,8 @@ static void *decode_plane_worker(void *arg) {
 }
 
 static int encode_parallel_planes(const uint16_t *pixels, uint32_t width, uint32_t height,
-                                  uint32_t sample_bits, uint32_t crc,
-                                  uint8_t *out, size_t out_capacity, size_t *out_size) {
+                                  uint32_t input_bits, uint32_t sample_bits, const uint16_t *fwd_lut,
+                                  uint32_t crc, uint8_t *out, size_t out_capacity, size_t *out_size) {
     if (out_capacity < BL_PARALLEL_HEADER_BYTES + 16)
         return GPR_BL_BUFFER_TOO_SMALL;
     uint64_t plane_pixels = ((uint64_t)(width + 1) / 2) * ((uint64_t)(height + 1) / 2);
@@ -269,8 +331,10 @@ static int encode_parallel_planes(const uint16_t *pixels, uint32_t width, uint32
     memset(tasks, 0, sizeof(tasks));
     for (unsigned p = 0; p < 4; ++p) {
         tasks[p].src = pixels;
+        tasks[p].lut = fwd_lut;
         tasks[p].width = width;
         tasks[p].height = height;
+        tasks[p].input_bits = input_bits;
         tasks[p].sample_bits = sample_bits;
         tasks[p].phase = p;
         tasks[p].cap = plane_cap;
@@ -326,6 +390,30 @@ static int encode_parallel_planes(const uint16_t *pixels, uint32_t width, uint32
     return rc;
 }
 
+int gpr_bayer_lossless_encode_lut(const uint16_t *pixels, uint32_t width, uint32_t height,
+                                  uint32_t input_bits, uint32_t out_sample_bits,
+                                  const uint16_t *fwd_lut, uint8_t *out, size_t out_capacity,
+                                  size_t *out_size) {
+    if (!pixels || !out || !out_size || !valid_dims(width, height, out_sample_bits) ||
+        (input_bits != 12 && input_bits != 14 && input_bits != 16))
+        return GPR_BL_BAD_ARG;
+    if (out_capacity < GPR_BAYER_LOSSLESS_HEADER_BYTES + 8)
+        return GPR_BL_BUFFER_TOO_SMALL;
+
+    if (fwd_lut) {
+        /* Fused LUT always uses parallel 4-plane path (works for all valid w,h >= 2). */
+        return encode_parallel_planes(pixels, width, height, input_bits, out_sample_bits, fwd_lut,
+                                      0U, out, out_capacity, out_size);
+    }
+
+    uint32_t crc = gpr_gvid_crc32(0, pixels, (size_t)width * (size_t)height * sizeof(uint16_t));
+    if (width >= 64 && height >= 64) {
+        return encode_parallel_planes(pixels, width, height, input_bits, out_sample_bits, NULL,
+                                      crc, out, out_capacity, out_size);
+    }
+    return GPR_BL_BAD_ARG; /* handled below in gpr_bayer_lossless_encode */
+}
+
 int gpr_bayer_lossless_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
                               uint32_t sample_bits, uint8_t *out, size_t out_capacity,
                               size_t *out_size) {
@@ -336,7 +424,8 @@ int gpr_bayer_lossless_encode(const uint16_t *pixels, uint32_t width, uint32_t h
 
     uint32_t crc = gpr_gvid_crc32(0, pixels, (size_t)width * (size_t)height * sizeof(uint16_t));
     if (width >= 64 && height >= 64) {
-        return encode_parallel_planes(pixels, width, height, sample_bits, crc, out, out_capacity, out_size);
+        return encode_parallel_planes(pixels, width, height, sample_bits, sample_bits, NULL,
+                                      crc, out, out_capacity, out_size);
     }
 
     const uint32_t mask = (sample_bits == 16) ? 0xFFFFU : ((1U << sample_bits) - 1U);
@@ -405,9 +494,10 @@ int gpr_bayer_lossless_encode(const uint16_t *pixels, uint32_t width, uint32_t h
     return GPR_BL_OK;
 }
 
-int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
-                              uint16_t *out_pixels, uint32_t expected_width,
-                              uint32_t expected_height, uint32_t expected_sample_bits) {
+int gpr_bayer_lossless_decode_lut(const uint8_t *in, size_t in_size,
+                                  uint16_t *out_pixels, uint32_t expected_width,
+                                  uint32_t expected_height, uint32_t expected_sample_bits,
+                                  const uint16_t *inv_lut) {
     if (!in || !out_pixels)
         return GPR_BL_BAD_ARG;
     if (in_size < GPR_BAYER_LOSSLESS_HEADER_BYTES)
@@ -436,6 +526,7 @@ int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
             uint32_t psz = get_u32_le(in + 24 + p * 4);
             if (psz == 0 || (size_t)psz > in_size - pos) return GPR_BL_CORRUPT;
             tasks[p].dst = out_pixels;
+            tasks[p].lut = inv_lut;
             tasks[p].width = width;
             tasks[p].height = height;
             tasks[p].sample_bits = sample_bits;
@@ -463,9 +554,12 @@ int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
         for (unsigned p = 0; p < 4; ++p) {
             if (tasks[p].status != GPR_BL_OK) return tasks[p].status;
         }
+        if (inv_lut) return GPR_BL_OK;
         uint32_t actual_crc = gpr_gvid_crc32(0, out_pixels, (size_t)width * (size_t)height * sizeof(uint16_t));
         return (actual_crc == expected_crc) ? GPR_BL_OK : GPR_BL_CORRUPT;
     }
+
+    if (inv_lut) return GPR_BL_CORRUPT;
 
     const uint32_t mask = (sample_bits == 16) ? 0xFFFFU : ((1U << sample_bits) - 1U);
     bl_reader r = { in + GPR_BAYER_LOSSLESS_HEADER_BYTES,
@@ -527,4 +621,11 @@ int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
     if (actual_crc != expected_crc)
         return GPR_BL_CORRUPT;
     return GPR_BL_OK;
+}
+
+int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
+                              uint16_t *out_pixels, uint32_t expected_width,
+                              uint32_t expected_height, uint32_t expected_sample_bits) {
+    return gpr_bayer_lossless_decode_lut(in, in_size, out_pixels, expected_width,
+                                         expected_height, expected_sample_bits, NULL);
 }
