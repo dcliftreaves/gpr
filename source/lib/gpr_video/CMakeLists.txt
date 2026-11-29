@@ -5,7 +5,7 @@ target_compile_features(gpr_gvid PRIVATE cxx_std_11)
 target_include_directories(gpr_gvid PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/gpr>)
 target_include_directories(gpr_gvid PRIVATE ${ZLIB_INCLUDE_DIRS})
-target_link_libraries(gpr_gvid PUBLIC ZLIB::ZLIB)
+target_link_libraries(gpr_gvid PUBLIC ZLIB::ZLIB Threads::Threads)
 if(GPR_ENABLE_VIDEO)
   add_library(gpr_video STATIC gpr_capture.cpp)
   target_compile_features(gpr_video PRIVATE cxx_std_11)

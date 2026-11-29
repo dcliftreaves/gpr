@@ -275,7 +275,8 @@ int main(int argc,char **argv) {
         cfg.metadata_size=std::strlen(static_cast<const char *>(cfg.metadata));
         uint32_t attempts=120,timeout=0;
         bool paced=false,leased=false,preview_from_encoder=false,preview_streamed=false,preview_sync_stages=false; Output output;
-        std::string path; std::vector<std::string> inputs,metadata_paths,source_metadata;
+        std::string path, codec_name="vc5", clip_metadata_path, clip_metadata_buf;
+        std::vector<std::string> inputs,metadata_paths,source_metadata;
         std::vector<std::string> preview_profiles;uint32_t preview_every=3,preview_delay=0,preview_fail_after=0;bool preview_option=false,preview_background=true;
         for (int a=1;a<argc;++a) {
             std::string k=argv[a];
@@ -309,6 +310,8 @@ int main(int argc,char **argv) {
             else if (k=="--source-metadata") metadata_paths.push_back(v);
             else if (k=="--preview-profile") preview_profiles.push_back(v);
             else if (k=="--output") path=v;
+            else if (k=="--codec") codec_name=v;
+            else if (k=="--clip-metadata") clip_metadata_path=v;
             else if (k=="--cfa") {
                 if (v.size()!=4) throw std::runtime_error("CFA must have four letters");
                 std::memcpy(cfg.video.cfa,v.data(),4);
@@ -360,10 +363,23 @@ int main(int argc,char **argv) {
             cfg.metadata="{\"source_kind\":\"raw_fixture_replay\",\"calibration\":\"per_source_metadata\"}";
             cfg.metadata_size=std::strlen(static_cast<const char *>(cfg.metadata));
         }
+        if (!clip_metadata_path.empty()) {
+            std::ifstream in(clip_metadata_path,std::ios::binary|std::ios::ate);
+            if (!in || in.tellg()<=0 || in.tellg()>std::streamoff(GPR_GVID_METADATA_LIMIT))
+                throw std::runtime_error("invalid/large clip metadata JSON");
+            clip_metadata_buf.resize(size_t(in.tellg())); in.seekg(0);
+            if (!in.read(&clip_metadata_buf[0],clip_metadata_buf.size()))
+                throw std::runtime_error("short clip metadata JSON");
+            cfg.metadata=clip_metadata_buf.data();
+            cfg.metadata_size=clip_metadata_buf.size();
+        }
+        char codec_fourcc[4]={'V','C','5','\0'};
+        if (codec_name=="bl01" || codec_name=="BL01") std::memcpy(codec_fourcc,"BL01",4);
+        else if (codec_name!="vc5" && codec_name!="VC5") throw std::runtime_error("unsupported --codec (use vc5 or bl01)");
         uint8_t header[64];
         if (path.empty() || inputs.empty() || inputs.size()>16 || !attempts || attempts>1000000 ||
             !cfg.max_inflight || cfg.max_inflight>16 ||
-            gpr_gvid_write_header(header,&cfg.video,cfg.metadata,cfg.metadata_size)) throw std::runtime_error("invalid configuration");
+            gpr_gvid_write_header_codec(header,&cfg.video,codec_fourcc,cfg.metadata,cfg.metadata_size)) throw std::runtime_error("invalid configuration");
         cfg.stride_bytes=cfg.video.width*2;
 #if GPR_CAPTURE_HAS_PREVIEW
         if (!preview_profiles.empty()) {
@@ -406,10 +422,17 @@ int main(int argc,char **argv) {
         if (output.fd<0) throw std::runtime_error("cannot create new output file");
         gpr_capture_callbacks callbacks={Output::write,Output::complete,&output};
         uint64_t setup_begin=now_ns(); gpr_capture *created=nullptr;
-        int create_error=preview_streamed ?
-            gpr_capture_create_with_encoder_rows(&cfg,&callbacks,Output::encoded,&output,Output::rows,&output,&created):
-            gpr_capture_create_with_encoder_preview(&cfg,&callbacks,Output::encoded,&output,
-                preview_from_encoder ? Output::coefficients:nullptr,&output,&created);
+        int create_error=0;
+        if (!std::memcmp(codec_fourcc,"BL01",4)) {
+            if (preview_option || !preview_profiles.empty())
+                throw std::runtime_error("preview is not supported with --codec bl01");
+            create_error=gpr_capture_create_with_codec(&cfg,codec_fourcc,&callbacks,&created);
+        } else {
+            create_error=preview_streamed ?
+                gpr_capture_create_with_encoder_rows(&cfg,&callbacks,Output::encoded,&output,Output::rows,&output,&created):
+                gpr_capture_create_with_encoder_preview(&cfg,&callbacks,Output::encoded,&output,
+                    preview_from_encoder ? Output::coefficients:nullptr,&output,&created);
+        }
         if (create_error) throw std::runtime_error("capture create failed");
         std::unique_ptr<gpr_capture,decltype(&gpr_capture_destroy)> capture(created,gpr_capture_destroy);
 #if GPR_CAPTURE_HAS_PREVIEW

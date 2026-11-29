@@ -16,6 +16,7 @@ typedef struct {
     uint32_t version;
     const uint8_t *metadata;
     size_t metadata_size;
+    char codec[4];
 } gpr_gvid_stream_info;
 typedef struct {
     uint64_t index,timestamp_ns;

@@ -63,9 +63,11 @@ uint32_t gpr_gvid_crc32(uint32_t previous, const void *data, size_t size) {
 static int metadata_valid(const void *data, size_t size) {
     return size <= GPR_GVID_METADATA_LIMIT && (size == 0 || data != NULL);
 }
-int gpr_gvid_write_header(uint8_t out[64], const gpr_gvid_config *cfg,
-                          const void *metadata, size_t size) {
-    if (!out || !cfg || !metadata_valid(metadata, size) || !cfg->width || !cfg->height ||
+int gpr_gvid_write_header_codec(uint8_t out[64], const gpr_gvid_config *cfg,
+                                const char codec[4],
+                                const void *metadata, size_t size) {
+    if (!out || !cfg || !codec || !metadata_valid(metadata, size) || !cfg->width || !cfg->height ||
+        (memcmp(codec, "VC5\0", 4) && memcmp(codec, "BL01", 4)) ||
         cfg->width > GPR_GVID_MAX_DIMENSION || cfg->height > GPR_GVID_MAX_DIMENSION ||
         (uint64_t)cfg->width*cfg->height > GPR_GVID_MAX_PIXELS || cfg->width % 2 || cfg->height % 2 ||
         !cfg->fps_num || !cfg->fps_den || cfg->fps_num > 240000 || cfg->fps_den > 10000 ||
@@ -75,13 +77,17 @@ int gpr_gvid_write_header(uint8_t out[64], const gpr_gvid_config *cfg,
          memcmp(cfg->cfa, "GRBG", 4) && memcmp(cfg->cfa, "BGGR", 4))) return -1;
     memset(out, 0, 64);
     memcpy(out, "GVID", 4); put(out+4, 3, 2); put(out+6, 64, 2);
-    memcpy(out+8, "VC5\0", 4); put(out+12, cfg->width, 4); put(out+16, cfg->height, 4);
+    memcpy(out+8, codec, 4); put(out+12, cfg->width, 4); put(out+16, cfg->height, 4);
     put(out+20, cfg->fps_num, 4); put(out+24, cfg->fps_den, 4); put(out+28, cfg->quality, 4);
     memcpy(out+32, cfg->cfa, 4); put(out+36, cfg->sample_bits, 4);
     put(out+40, 48, 4); put(out+44, size, 4); put(out+48, 1, 4);
     put(out+52, gpr_gvid_crc32(0, metadata, size), 4);
     put(out+56, gpr_gvid_crc32(0, out, 56), 4);
     return 0;
+}
+int gpr_gvid_write_header(uint8_t out[64], const gpr_gvid_config *cfg,
+                          const void *metadata, size_t size) {
+    return gpr_gvid_write_header_codec(out, cfg, "VC5\0", metadata, size);
 }
 int gpr_gvid_write_frame_with_crc(uint8_t out[48], uint64_t index, uint64_t timestamp_ns,
                                   size_t payload_size, uint32_t payload_crc32,

@@ -75,9 +75,9 @@ static void unpack_csi2p_12(const uint8_t *src, size_t stride, uint16_t *dst,
 
 struct FileSink {
     int fd = -1;
-    static int write_cb(void *user, const void *data, size_t size) {
+    static int write_cb(void *user, const uint8_t *data, size_t size) {
         int fd = static_cast<FileSink *>(user)->fd;
-        const uint8_t *p = static_cast<const uint8_t *>(data);
+        const uint8_t *p = data;
         while (size > 0) {
             ssize_t n = ::write(fd, p, size);
             if (n <= 0) return -1;
@@ -85,10 +85,6 @@ struct FileSink {
             size -= (size_t)n;
         }
         return 0;
-    }
-    static int flush_cb(void *user) {
-        int fd = static_cast<FileSink *>(user)->fd;
-        return ::fsync(fd) == 0 ? 0 : -1;
     }
 };
 
@@ -170,27 +166,30 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    std::string clip_meta = std::string("{\"camera_id\":\"") + camera->id() +
+                            "\",\"pixel_format\":\"" + stream_cfg.pixelFormat.toString() +
+                            "\",\"adapter\":\"gpr_libcamera_app\"}";
+
     gpr_capture_config cap_cfg{};
-    cap_cfg.gvid.width = stream_cfg.size.width;
-    cap_cfg.gvid.height = stream_cfg.size.height;
-    cap_cfg.gvid.fps_num = fps;
-    cap_cfg.gvid.fps_den = 1;
-    cap_cfg.gvid.quality = quality;
-    cap_cfg.gvid.sample_bits = mapped.sample_bits;
-    std::memcpy(cap_cfg.gvid.cfa, mapped.cfa, 4);
-    cap_cfg.queue_depth = queue_depth;
+    cap_cfg.video.width = stream_cfg.size.width;
+    cap_cfg.video.height = stream_cfg.size.height;
+    cap_cfg.video.fps_num = fps;
+    cap_cfg.video.fps_den = 1;
+    cap_cfg.video.quality = quality;
+    cap_cfg.video.sample_bits = mapped.sample_bits;
+    std::memcpy(cap_cfg.video.cfa, mapped.cfa, 4);
+    cap_cfg.stride_bytes = mapped.packed_csi2p ? (stream_cfg.size.width * 2U) : stream_cfg.stride;
+    cap_cfg.max_inflight = queue_depth;
     cap_cfg.workspace_bytes = 256ULL * 1024 * 1024;
+    cap_cfg.metadata = clip_meta.data();
+    cap_cfg.metadata_size = clip_meta.size();
 
     gpr_capture_callbacks cb{};
     cb.user = &sink;
     cb.write = FileSink::write_cb;
-    cb.flush = FileSink::flush_cb;
 
-    std::string clip_meta = std::string("{\"camera_id\":\"") + camera->id() +
-                            "\",\"pixel_format\":\"" + stream_cfg.pixelFormat.toString() +
-                            "\",\"adapter\":\"gpr_libcamera_app\"}";
-    gpr_capture *cap = gpr_capture_create(&cap_cfg, &cb, clip_meta.data(), clip_meta.size());
-    if (!cap) {
+    gpr_capture *cap = nullptr;
+    if (gpr_capture_create(&cap_cfg, &cb, &cap) != GPR_CAPTURE_OK || !cap) {
         std::fprintf(stderr, "gpr_libcamera_app: gpr_capture_create failed\n");
         ::close(sink.fd);
         camera->release();
@@ -226,6 +225,8 @@ int main(int argc, char **argv) {
     std::mutex done_mu;
     std::condition_variable done_cv;
     std::atomic<uint32_t> captured{0};
+    std::atomic<uint64_t> accepted{0};
+    std::atomic<uint64_t> overruns{0};
     std::vector<uint16_t> unpack_buf;
     if (mapped.packed_csi2p) {
         unpack_buf.resize((size_t)stream_cfg.size.width * stream_cfg.size.height);
@@ -249,17 +250,23 @@ int main(int argc, char **argv) {
                     "{\"sensor_sequence\":%u,\"sensor_timestamp_ns\":%llu}",
                     fb->metadata().sequence, (unsigned long long)ts_ns);
 
+                gpr_capture_frame frame{};
+                frame.index = accepted.load();
+                frame.timestamp_ns = ts_ns;
+                frame.metadata = fmeta;
+                frame.metadata_size = (size_t)flen;
                 if (mapped.packed_csi2p) {
                     unpack_csi2p_12(static_cast<const uint8_t *>(addr), stream_cfg.stride,
                                     unpack_buf.data(), stream_cfg.size.width, stream_cfg.size.height);
-                    gpr_capture_submit(cap, unpack_buf.data(),
-                                       unpack_buf.size() * sizeof(uint16_t),
-                                       stream_cfg.size.width * sizeof(uint16_t),
-                                       ts_ns, fmeta, (size_t)flen, 0);
+                    frame.data = unpack_buf.data();
+                    frame.size_bytes = unpack_buf.size() * sizeof(uint16_t);
                 } else {
-                    gpr_capture_submit(cap, addr, plane.length, stream_cfg.stride,
-                                       ts_ns, fmeta, (size_t)flen, 0);
+                    frame.data = addr;
+                    frame.size_bytes = plane.length;
                 }
+                int sub_rc = gpr_capture_submit(cap, &frame, 0);
+                if (sub_rc == GPR_CAPTURE_OK) accepted.fetch_add(1);
+                else if (sub_rc == GPR_CAPTURE_BUSY) overruns.fetch_add(1);
                 ::munmap(addr, plane.length);
             }
         }
@@ -284,11 +291,12 @@ int main(int argc, char **argv) {
     gpr_capture_stats stats{};
     gpr_capture_get_stats(cap, &stats);
     gpr_capture_destroy(cap);
+    ::fsync(sink.fd);
     ::close(sink.fd);
     camera->release();
     cm->stop();
 
     std::printf("{\"schema\":\"gpr.libcamera_capture.v1\",\"written\":%llu,\"overruns\":%llu,\"error\":%d}\n",
-                (unsigned long long)stats.written, (unsigned long long)stats.overruns, rc);
+                (unsigned long long)stats.written, (unsigned long long)overruns.load(), rc);
     return rc == 0 ? 0 : 1;
 }

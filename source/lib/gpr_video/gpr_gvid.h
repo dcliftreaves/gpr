@@ -42,6 +42,9 @@ typedef struct {
 uint32_t gpr_gvid_crc32(uint32_t previous, const void *data, size_t size);
 int gpr_gvid_write_header(uint8_t out[64], const gpr_gvid_config *cfg,
                           const void *metadata, size_t metadata_size);
+int gpr_gvid_write_header_codec(uint8_t out[64], const gpr_gvid_config *cfg,
+                                const char codec[4],
+                                const void *metadata, size_t metadata_size);
 int gpr_gvid_write_frame(uint8_t out[48], uint64_t index, uint64_t timestamp_ns,
                          const void *payload, size_t payload_size,
                          const void *metadata, size_t metadata_size);
