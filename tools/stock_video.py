@@ -39,8 +39,14 @@ def read_header(f):
     if len(data) != CLIP.size:
         raise ValueError("truncated clip header")
     magic, version, size, codec, w, h, num, den, q, bayer, bits, fs, reserved = CLIP.unpack(data)
-    if magic != b"GVID" or version not in (2, 3) or size != 64 or codec != b"VC5\0":
-        raise ValueError("unsupported GVID profile (requires stock VC-5 v2/v3)")
+    if magic != b"GVID" or version not in (2, 3) or size != 64:
+        raise ValueError("unsupported GVID profile (requires GVID v2/v3)")
+    if codec == b"VC5\0":
+        codec_name = "stock_vc5"
+    elif version == 3 and codec == b"BL01":
+        codec_name = "bayer_lossless"
+    else:
+        raise ValueError("unsupported GVID codec (requires stock VC-5 v2/v3 or BL01 v3)")
     if version == 2 and (bayer, bits, fs, reserved) != (b"RGGB", 14, 32, bytes(20)):
         raise ValueError("unsupported GVID v2 profile")
     geometry = valid_v3_geometry(w, h)
@@ -52,7 +58,7 @@ def read_header(f):
     if version == 2 and (den != 1 or num > 240):
         raise ValueError("unsupported GVID v2 frame rate")
     header = dict(width=w, height=h, fps_num=num, fps_den=den, quality=q,
-                  bayer=bayer.decode("ascii"), sample_bits=bits, codec="stock_vc5", version=version,
+                  bayer=bayer.decode("ascii"), sample_bits=bits, codec=codec_name, version=version,
                   frame_header_bytes=fs)
     if version == 3:
         meta_size, flags, checksum, header_crc, zeros = struct.unpack("<IIIII", reserved)
@@ -462,6 +468,8 @@ def main():
                         help="export calibrated editable RAWs; GPR copies the original VC-5 payload")
     parser.add_argument("--metadata-file", type=Path,
                         help="gpr.raw_metadata.v1 default calibration; per-frame/clip raw_metadata overrides it")
+    parser.add_argument("--export-amf", type=Path,
+                        help="export embedded gpr.look.v1 clip metadata to an ACES 2.0 AMF XML sidecar")
     args = parser.parse_args()
     metal=stock_metal.configuration(args)
     standalone=stock_native.configuration(args)
@@ -611,6 +619,15 @@ def main():
     report["required_MBps"] = (sum(row["bytes"] + header["frame_header_bytes"] + row.get("metadata_bytes", 0)
                                      for row in report["frames"]) / report["frame_count"]
                                * header["fps_num"] / header["fps_den"] / 1e6) if report["frame_count"] else 0
+    if args.export_amf:
+        import stock_look
+        clip_meta = header.get("metadata", {})
+        look = clip_meta.get("look") if isinstance(clip_meta, dict) else None
+        if not look:
+            raise ValueError("clip metadata does not contain an embedded gpr.look.v1 'look' object")
+        args.export_amf.write_text(stock_look.to_amf_xml(look))
+        report["exported_amf"] = str(args.export_amf)
+        report["look_sha256"] = stock_look.recipe_sha256(look)
     result = json.dumps(report, indent=2) + "\n"
     if args.out_dir:
         (args.out_dir / "receipt.json").write_text(result)

@@ -62,6 +62,9 @@ typedef struct {
 
 int gpr_capture_create(const gpr_capture_config *cfg, const gpr_capture_callbacks *callbacks,
                        gpr_capture **out);
+/* Select an explicit GVID v3 codec FourCC ("VC5\0" or "BL01" bit-exact lossless). */
+int gpr_capture_create_with_codec(const gpr_capture_config *cfg, const char codec[4],
+                                  const gpr_capture_callbacks *callbacks, gpr_capture **out);
 typedef struct {
     uint64_t index,timestamp_ns,encode_ns;
     const uint8_t *payload;

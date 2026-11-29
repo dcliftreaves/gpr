@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "gpr_capture.h"
+#include "gpr_bayer_lossless.h"
 #include "vc5_encoder.h"
 #include <algorithm>
 #include <atomic>
@@ -91,6 +92,7 @@ struct Slot {
 
 struct gpr_capture {
     gpr_capture_config cfg;
+    char codec[4] = {'V','C','5','\0'};
     gpr_capture_callbacks callbacks;
     gpr_capture_encoded_fn encoded=nullptr;
     void *encoded_user=nullptr;
@@ -185,9 +187,36 @@ struct gpr_capture {
                 }
                 Slot &slot=slots[index];
                 size_t raw_size=size_t(cfg.video.width)*cfg.video.height*2;
+                bool is_bl01=!std::memcmp(codec,"BL01",4);
+                bool okay=false;
+                auto start=Clock::now();
+                if (is_bl01) {
+                    size_t max_bytes=gpr_bayer_lossless_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits);
+                    if (max_bytes) {
+                        uint8_t *buf=static_cast<uint8_t *>(std::malloc(max_bytes));
+                        std::unique_ptr<uint8_t,Slot::FreePayload> owner(buf);
+                        size_t coded_size=0;
+                        int bl_err=buf ? gpr_bayer_lossless_encode(
+                            reinterpret_cast<const uint16_t *>(slot.input),
+                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                            buf,max_bytes,&coded_size) : GPR_BL_NOMEM;
+                        slot.encode_ns=elapsed(start);
+                        okay=(bl_err==GPR_BL_OK && coded_size>0 && coded_size<=max_bytes);
+                        if (okay) {
+                            uint8_t *shrunk=static_cast<uint8_t *>(std::realloc(owner.get(),coded_size));
+                            if (shrunk) { owner.release(); slot.encoded.reset(shrunk); }
+                            else { slot.encoded.reset(owner.release()); }
+                            slot.payload_crc=gpr_gvid_crc32(0,slot.encoded.get(),coded_size);
+                            std::vector<uint8_t>().swap(slot.payload);
+                            slot.payload_size=coded_size;
+                        }
+                    } else {
+                        slot.encode_ns=elapsed(start);
+                    }
+                    release_input(slot);
+                } else {
                 size_t payload_bound=raw_size+raw_size/2+1024*1024;
                 gpr_buffer input={const_cast<uint8_t *>(slot.input),raw_size}, compressed={nullptr,0};
-                auto start=Clock::now();
                 CODEC_ERROR error;
                 PreviewContext context={this,&slot};
                 if (preview_rows) error=vc5_encoder_process_with_preview_rows(&p,&input,
@@ -198,7 +227,7 @@ struct gpr_capture {
                 // throws. It must be freed before resetting the codec arena.
                 std::unique_ptr<void,decltype(p.mem_free)> output(compressed.buffer,p.mem_free);
                 slot.encode_ns=elapsed(start);
-                bool okay=!error && compressed.buffer && compressed.size && compressed.size<=payload_bound;
+                okay=!error && compressed.buffer && compressed.size && compressed.size<=payload_bound;
                 if (okay) {
                     if (!cfg.workspace_bytes || workspace.detach(compressed.buffer)) {
                         // The storage worker owns the standalone codec output
@@ -220,6 +249,7 @@ struct gpr_capture {
                 output.reset();
                 workspace.reset();
                 release_input(slot);
+                }
                 if (okay && encoded) {
                     gpr_capture_encoded_frame frame={slot.index,slot.timestamp,slot.encode_ns,
                         slot.payload_data(),slot.payload_size};
@@ -277,7 +307,7 @@ struct gpr_capture {
         bool owned_written=false;
         try {
             uint8_t header[64]; uint32_t crc=0;
-            if (gpr_gvid_write_header(header,&cfg.video,metadata.data(),metadata.size()) ||
+            if (gpr_gvid_write_header_codec(header,&cfg.video,codec,metadata.data(),metadata.size()) ||
                 !emit(header,64,&crc) || !emit(metadata.data(),metadata.size(),&crc)) {
                 fail(GPR_CAPTURE_WRITER);
             } else {
@@ -345,20 +375,22 @@ extern "C" int gpr_capture_create_with_observer(const gpr_capture_config *cfg,
     const gpr_capture_callbacks *cb,gpr_capture_encoded_fn encoded,void *encoded_user,gpr_capture **out) {
     return gpr_capture_create_with_encoder_preview(cfg,cb,encoded,encoded_user,nullptr,nullptr,out);
 }
-static int create_capture(const gpr_capture_config *cfg,
+static int create_capture(const gpr_capture_config *cfg, const char codec[4],
     const gpr_capture_callbacks *cb,gpr_capture_encoded_fn encoded,void *encoded_user,
     gpr_capture_preview_fn preview,void *preview_user,
     gpr_capture_preview_row_fn rows,void *row_user,gpr_capture **out) {
-    if (!out) return GPR_CAPTURE_INVALID;
+    if (!out || !codec) return GPR_CAPTURE_INVALID;
     *out=nullptr;
     uint8_t header[64];
     if (!cfg || !cb || !cb->write || !cfg->max_inflight || cfg->max_inflight>16 ||
         cfg->video.width<48 || cfg->video.height<48 ||
         cfg->stride_bytes<size_t(cfg->video.width)*2 || cfg->stride_bytes>INT32_MAX ||
         cfg->workspace_bytes>size_t(2048)*1024*1024 ||
-        gpr_gvid_write_header(header,&cfg->video,cfg->metadata,cfg->metadata_size)) return GPR_CAPTURE_INVALID;
+        gpr_gvid_write_header_codec(header,&cfg->video,codec,cfg->metadata,cfg->metadata_size)) return GPR_CAPTURE_INVALID;
+    if (!std::memcmp(codec,"BL01",4) && (preview || rows)) return GPR_CAPTURE_INVALID;
     try {
         std::unique_ptr<gpr_capture> capture(new gpr_capture(*cfg,*cb));
+        std::memcpy(capture->codec,codec,4);
         capture->encoded=encoded;capture->encoded_user=encoded_user;
         capture->preview=preview;capture->preview_user=preview_user;
         capture->preview_rows=rows;capture->preview_row_user=row_user;
@@ -368,15 +400,19 @@ static int create_capture(const gpr_capture_config *cfg,
         *out=capture.release(); return GPR_CAPTURE_OK;
     } catch (...) { return GPR_CAPTURE_NOMEM; }
 }
+extern "C" int gpr_capture_create_with_codec(const gpr_capture_config *cfg, const char codec[4],
+    const gpr_capture_callbacks *cb, gpr_capture **out) {
+    return create_capture(cfg,codec,cb,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,out);
+}
 extern "C" int gpr_capture_create_with_encoder_preview(const gpr_capture_config *cfg,
     const gpr_capture_callbacks *cb,gpr_capture_encoded_fn encoded,void *encoded_user,
     gpr_capture_preview_fn preview,void *preview_user,gpr_capture **out) {
-    return create_capture(cfg,cb,encoded,encoded_user,preview,preview_user,nullptr,nullptr,out);
+    return create_capture(cfg,"VC5\0",cb,encoded,encoded_user,preview,preview_user,nullptr,nullptr,out);
 }
 extern "C" int gpr_capture_create_with_encoder_rows(const gpr_capture_config *cfg,
     const gpr_capture_callbacks *cb,gpr_capture_encoded_fn encoded,void *encoded_user,
     gpr_capture_preview_row_fn rows,void *row_user,gpr_capture **out) {
-    return create_capture(cfg,cb,encoded,encoded_user,nullptr,nullptr,rows,row_user,out);
+    return create_capture(cfg,"VC5\0",cb,encoded,encoded_user,nullptr,nullptr,rows,row_user,out);
 }
 extern "C" int gpr_capture_submit(gpr_capture *c,const gpr_capture_frame *frame,uint32_t timeout_ms) {
     if (!c || !frame || !frame->data || frame->metadata_size>GPR_GVID_METADATA_LIMIT ||

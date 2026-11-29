@@ -38,13 +38,17 @@ struct gpr_gvid_reader {
     }
     void header() {
         uint8_t h[64]; exact(h,64);
-        require(!std::memcmp(h,"GVID",4) && le(h+6,2)==64 && !std::memcmp(h+8,"VC5\0",4));
+        require(!std::memcmp(h,"GVID",4) && le(h+6,2)==64);
         info.version=uint32_t(le(h+4,2)); require(info.version==2 || info.version==3);
+        bool is_vc5=!std::memcmp(h+8,"VC5\0",4);
+        bool is_bl01=(info.version==3 && !std::memcmp(h+8,"BL01",4));
+        require(is_vc5 || is_bl01);
+        std::memcpy(info.codec,h+8,4);
         auto &v=info.video;
         v.width=uint32_t(le(h+12,4)); v.height=uint32_t(le(h+16,4));
         v.fps_num=uint32_t(le(h+20,4)); v.fps_den=uint32_t(le(h+24,4));
         v.quality=uint32_t(le(h+28,4)); std::memcpy(v.cfa,h+32,4); v.sample_bits=uint32_t(le(h+36,4));
-        uint8_t check[64]; require(!gpr_gvid_write_header(check,&v,nullptr,0));
+        uint8_t check[64]; require(!gpr_gvid_write_header_codec(check,&v,info.codec,nullptr,0));
         if (info.version==2) {
             require(v.width<=8192 && v.height<=6144 && !(v.width%8) && !(v.height%8));
             require(!std::memcmp(v.cfa,"RGGB",4) && v.sample_bits==14 && v.fps_den==1 &&
