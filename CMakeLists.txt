@@ -361,6 +361,9 @@ if(GPR_BUILD_MEDIA_TESTS)
   add_test(NAME bl01_gvid_e2e COMMAND ${PYTHON_EXECUTABLE} ${gpr_SOURCE_DIR}/tests/bl01_gvid_e2e_test.py
     --capture $<TARGET_FILE:gpr_capture_app> --decoder $<TARGET_FILE:stock_video>)
   set_tests_properties(bl01_gvid_e2e PROPERTIES TIMEOUT 120)
+  add_test(NAME gpr_cam COMMAND ${PYTHON_EXECUTABLE} ${gpr_SOURCE_DIR}/tests/gpr_cam_test.py
+    --capture $<TARGET_FILE:gpr_capture_app> --decoder $<TARGET_FILE:stock_video>)
+  set_tests_properties(gpr_cam PROPERTIES TIMEOUT 120)
   if(TARGET gpr_mov)
     add_test(NAME stock_sequence COMMAND ${PYTHON_EXECUTABLE} ${gpr_SOURCE_DIR}/tests/stock_sequence_test.py
       --sdk $<TARGET_FILE:gpr_tools> --bridge $<TARGET_FILE:gpr_mov>)

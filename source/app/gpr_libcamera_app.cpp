@@ -92,21 +92,36 @@ struct FileSink {
 
 int main(int argc, char **argv) {
     const char *output_path = nullptr;
+    const char *codec_arg = "an01";
+    const char *clip_meta_path = nullptr;
     uint32_t target_frames = 120;
     uint32_t fps = 24;
     uint32_t quality = 3;
     uint32_t queue_depth = 8;
+    uint32_t req_width = 0, req_height = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--output") && i + 1 < argc) output_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--codec") && i + 1 < argc) codec_arg = argv[++i];
+        else if (!std::strcmp(argv[i], "--clip-metadata") && i + 1 < argc) clip_meta_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--width") && i + 1 < argc) req_width = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--height") && i + 1 < argc) req_height = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) target_frames = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--fps") && i + 1 < argc) fps = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--quality") && i + 1 < argc) quality = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--queue") && i + 1 < argc) queue_depth = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--help")) {
-            std::printf("usage: gpr_libcamera_app --output clip.gvid [--frames 120] [--fps 24] [--quality 3] [--queue 8]\n");
+            std::printf("usage: gpr_libcamera_app --output clip.gvid [--codec an01|vc5|bl01] [--width W --height H] [--frames 120] [--fps 24] [--quality 3] [--queue 8] [--clip-metadata meta.json]\n");
             return 0;
         }
+    }
+
+    char codec_fourcc[4] = {'V', 'C', '5', '\0'};
+    if (!std::strcmp(codec_arg, "bl01") || !std::strcmp(codec_arg, "BL01")) std::memcpy(codec_fourcc, "BL01", 4);
+    else if (!std::strcmp(codec_arg, "an01") || !std::strcmp(codec_arg, "AN01")) std::memcpy(codec_fourcc, "AN01", 4);
+    else if (std::strcmp(codec_arg, "vc5") && std::strcmp(codec_arg, "VC5")) {
+        std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, or bl01)\n", codec_arg);
+        return 1;
     }
 
     auto cm = std::make_unique<libcamera::CameraManager>();
@@ -141,6 +156,10 @@ int main(int argc, char **argv) {
     }
 
     libcamera::StreamConfiguration &stream_cfg = config->at(0);
+    if (req_width > 0 && req_height > 0) {
+        stream_cfg.size.width = req_width;
+        stream_cfg.size.height = req_height;
+    }
     config->validate();
     RawFormatMap mapped{};
     if (!map_pixel_format(stream_cfg.pixelFormat, &mapped)) {
@@ -169,6 +188,19 @@ int main(int argc, char **argv) {
     std::string clip_meta = std::string("{\"camera_id\":\"") + camera->id() +
                             "\",\"pixel_format\":\"" + stream_cfg.pixelFormat.toString() +
                             "\",\"adapter\":\"gpr_libcamera_app\"}";
+    if (clip_meta_path) {
+        FILE *mf = std::fopen(clip_meta_path, "rb");
+        if (mf) {
+            std::fseek(mf, 0, SEEK_END);
+            long sz = std::ftell(mf);
+            std::fseek(mf, 0, SEEK_SET);
+            if (sz > 0 && sz <= GPR_GVID_METADATA_LIMIT) {
+                clip_meta.resize((size_t)sz);
+                if (std::fread(&clip_meta[0], 1, (size_t)sz, mf) != (size_t)sz) clip_meta.clear();
+            }
+            std::fclose(mf);
+        }
+    }
 
     gpr_capture_config cap_cfg{};
     cap_cfg.video.width = stream_cfg.size.width;
@@ -189,7 +221,7 @@ int main(int argc, char **argv) {
     cb.write = FileSink::write_cb;
 
     gpr_capture *cap = nullptr;
-    if (gpr_capture_create(&cap_cfg, &cb, &cap) != GPR_CAPTURE_OK || !cap) {
+    if (gpr_capture_create_with_codec(&cap_cfg, codec_fourcc, &cb, &cap) != GPR_CAPTURE_OK || !cap) {
         std::fprintf(stderr, "gpr_libcamera_app: gpr_capture_create failed\n");
         ::close(sink.fd);
         camera->release();
