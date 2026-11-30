@@ -22,7 +22,7 @@ foreach(pair common:common vc5_common:codec_common vc5_encoder:encoder vc5_decod
 endforeach()
 if(TARGET gpr_gvid)
   set(GPR_PACKAGE_NEEDS_ZLIB ON)
-  install(FILES source/lib/gpr_video/gpr_gvid.h source/lib/gpr_video/gpr_gvid_reader.h source/lib/gpr_video/gpr_bayer_lossless.h
+  install(FILES source/lib/gpr_video/gpr_gvid.h source/lib/gpr_video/gpr_gvid_reader.h source/lib/gpr_video/gpr_bayer_lossless.h source/lib/gpr_video/gpr_bayer_anscombe.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gpr)
 endif()
 if(TARGET gpr_video)

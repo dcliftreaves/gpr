@@ -375,7 +375,8 @@ int main(int argc,char **argv) {
         }
         char codec_fourcc[4]={'V','C','5','\0'};
         if (codec_name=="bl01" || codec_name=="BL01") std::memcpy(codec_fourcc,"BL01",4);
-        else if (codec_name!="vc5" && codec_name!="VC5") throw std::runtime_error("unsupported --codec (use vc5 or bl01)");
+        else if (codec_name=="an01" || codec_name=="AN01") std::memcpy(codec_fourcc,"AN01",4);
+        else if (codec_name!="vc5" && codec_name!="VC5") throw std::runtime_error("unsupported --codec (use vc5, bl01, or an01)");
         uint8_t header[64];
         if (path.empty() || inputs.empty() || inputs.size()>16 || !attempts || attempts>1000000 ||
             !cfg.max_inflight || cfg.max_inflight>16 ||
@@ -423,9 +424,9 @@ int main(int argc,char **argv) {
         gpr_capture_callbacks callbacks={Output::write,Output::complete,&output};
         uint64_t setup_begin=now_ns(); gpr_capture *created=nullptr;
         int create_error=0;
-        if (!std::memcmp(codec_fourcc,"BL01",4)) {
+        if (!std::memcmp(codec_fourcc,"BL01",4) || !std::memcmp(codec_fourcc,"AN01",4)) {
             if (preview_option || !preview_profiles.empty())
-                throw std::runtime_error("preview is not supported with --codec bl01");
+                throw std::runtime_error("preview is not supported with --codec bl01/an01");
             create_error=gpr_capture_create_with_codec(&cfg,codec_fourcc,&callbacks,&created);
         } else {
             create_error=preview_streamed ?

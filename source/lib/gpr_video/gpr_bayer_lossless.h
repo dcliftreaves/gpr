@@ -32,11 +32,26 @@ int gpr_bayer_lossless_encode(const uint16_t *pixels, uint32_t width, uint32_t h
                               uint32_t sample_bits, uint8_t *out, size_t out_capacity,
                               size_t *out_size);
 
+/* Fused LUT variant: applies fwd_lut[pixels[i]] in-place inside parallel plane workers
+ * with zero intermediate frame buffer allocation (skips raw-CRC when fwd_lut != NULL
+ * since the outer AN01 container owns its header+payload integrity). */
+int gpr_bayer_lossless_encode_lut(const uint16_t *pixels, uint32_t width, uint32_t height,
+                                  uint32_t input_bits, uint32_t out_sample_bits,
+                                  const uint16_t *fwd_lut, uint8_t *out, size_t out_capacity,
+                                  size_t *out_size);
+
 /* Decode a BL01 payload back into tightly packed little-endian uint16_t Bayer samples.
  * Verifies header, bounds, and exact decoded raw CRC-32. */
 int gpr_bayer_lossless_decode(const uint8_t *in, size_t in_size,
                               uint16_t *out_pixels, uint32_t expected_width,
                               uint32_t expected_height, uint32_t expected_sample_bits);
+
+/* Fused inverse LUT variant: decodes and applies inv_lut[q] inside parallel plane workers
+ * without a second full-frame memory pass. */
+int gpr_bayer_lossless_decode_lut(const uint8_t *in, size_t in_size,
+                                  uint16_t *out_pixels, uint32_t expected_width,
+                                  uint32_t expected_height, uint32_t expected_sample_bits,
+                                  const uint16_t *inv_lut);
 
 #ifdef __cplusplus
 }

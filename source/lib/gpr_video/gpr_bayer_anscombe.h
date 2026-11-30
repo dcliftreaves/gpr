@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+#ifndef GPR_BAYER_ANSCOMBE_H
+#define GPR_BAYER_ANSCOMBE_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Photon-noise-optimal variance-stabilized Bayer codec (GVID FourCC "AN01").
+ *
+ * Applies a Generalized Anscombe Transform calibrated to the sensor's measured
+ * Poisson-Gaussian noise model: Var(y) = gain_alpha * y + read_sigma^2
+ * (for ADU counts y above black_level), quantizes uniformly in constant-noise
+ * sigma units (step_sigma, e.g. 0.50 -> <1% physical SNR penalty, zero bias),
+ * and encodes the resulting integer mosaic with 4-thread parallel BL01
+ * (same-color MED + adaptive Golomb-Rice).
+ */
+#define GPR_BAYER_ANSCOMBE_MAGIC "AN01"
+#define GPR_BAYER_ANSCOMBE_HEADER_BYTES 48
+
+enum {
+    GPR_AN_OK = 0,
+    GPR_AN_BAD_ARG = -1,
+    GPR_AN_CORRUPT = -2,
+    GPR_AN_NOMEM = -3,
+    GPR_AN_BUFFER_TOO_SMALL = -4
+};
+
+typedef struct {
+    uint32_t black_level;   /* Sensor black level in ADU */
+    uint32_t white_level;   /* Sensor white level in ADU */
+    float    gain_alpha;    /* Shot-noise gain in ADU / electron (> 0) */
+    float    read_sigma;    /* Electronic read noise std in ADU (> 0) */
+    float    step_sigma;    /* Quantization step in noise sigma units (e.g. 0.5f) */
+} gpr_anscombe_params;
+
+/* Populate sensible default noise parameters for a given sample_bits domain (12/14/16). */
+void gpr_anscombe_default_params(uint32_t sample_bits, gpr_anscombe_params *out);
+
+/* Conservative upper bound on encoded AN01 output size in bytes. */
+size_t gpr_bayer_anscombe_max_bytes(uint32_t width, uint32_t height, uint32_t sample_bits);
+
+/* Encode tightly packed little-endian uint16_t Bayer samples into AN01 format. */
+int gpr_bayer_anscombe_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
+                              uint32_t sample_bits, const gpr_anscombe_params *params,
+                              uint8_t *out, size_t out_capacity, size_t *out_size);
+
+/* Decode an AN01 payload back into tightly packed little-endian uint16_t linear Bayer samples. */
+int gpr_bayer_anscombe_decode(const uint8_t *in, size_t in_size,
+                              uint16_t *out_pixels, uint32_t expected_width,
+                              uint32_t expected_height, uint32_t expected_sample_bits);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

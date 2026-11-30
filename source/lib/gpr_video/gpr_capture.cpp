@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 #include "gpr_capture.h"
 #include "gpr_bayer_lossless.h"
+#include "gpr_bayer_anscombe.h"
 #include "vc5_encoder.h"
 #include <algorithm>
 #include <atomic>
@@ -188,20 +189,35 @@ struct gpr_capture {
                 Slot &slot=slots[index];
                 size_t raw_size=size_t(cfg.video.width)*cfg.video.height*2;
                 bool is_bl01=!std::memcmp(codec,"BL01",4);
+                bool is_an01=!std::memcmp(codec,"AN01",4);
                 bool okay=false;
                 auto start=Clock::now();
-                if (is_bl01) {
-                    size_t max_bytes=gpr_bayer_lossless_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits);
+                if (is_bl01 || is_an01) {
+                    size_t max_bytes=is_an01
+                        ? gpr_bayer_anscombe_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits)
+                        : gpr_bayer_lossless_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits);
                     if (max_bytes) {
                         uint8_t *buf=static_cast<uint8_t *>(std::malloc(max_bytes));
                         std::unique_ptr<uint8_t,Slot::FreePayload> owner(buf);
                         size_t coded_size=0;
-                        int bl_err=buf ? gpr_bayer_lossless_encode(
-                            reinterpret_cast<const uint16_t *>(slot.input),
-                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
-                            buf,max_bytes,&coded_size) : GPR_BL_NOMEM;
+                        int enc_err=GPR_BL_NOMEM;
+                        if (buf) {
+                            if (is_an01) {
+                                gpr_anscombe_params ap;
+                                gpr_anscombe_default_params(cfg.video.sample_bits,&ap);
+                                enc_err=gpr_bayer_anscombe_encode(
+                                    reinterpret_cast<const uint16_t *>(slot.input),
+                                    cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                    &ap,buf,max_bytes,&coded_size);
+                            } else {
+                                enc_err=gpr_bayer_lossless_encode(
+                                    reinterpret_cast<const uint16_t *>(slot.input),
+                                    cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                    buf,max_bytes,&coded_size);
+                            }
+                        }
                         slot.encode_ns=elapsed(start);
-                        okay=(bl_err==GPR_BL_OK && coded_size>0 && coded_size<=max_bytes);
+                        okay=(enc_err==0 && coded_size>0 && coded_size<=max_bytes);
                         if (okay) {
                             uint8_t *shrunk=static_cast<uint8_t *>(std::realloc(owner.get(),coded_size));
                             if (shrunk) { owner.release(); slot.encoded.reset(shrunk); }
@@ -387,7 +403,7 @@ static int create_capture(const gpr_capture_config *cfg, const char codec[4],
         cfg->stride_bytes<size_t(cfg->video.width)*2 || cfg->stride_bytes>INT32_MAX ||
         cfg->workspace_bytes>size_t(2048)*1024*1024 ||
         gpr_gvid_write_header_codec(header,&cfg->video,codec,cfg->metadata,cfg->metadata_size)) return GPR_CAPTURE_INVALID;
-    if (!std::memcmp(codec,"BL01",4) && (preview || rows)) return GPR_CAPTURE_INVALID;
+    if ((!std::memcmp(codec,"BL01",4) || !std::memcmp(codec,"AN01",4)) && (preview || rows)) return GPR_CAPTURE_INVALID;
     try {
         std::unique_ptr<gpr_capture> capture(new gpr_capture(*cfg,*cb));
         std::memcpy(capture->codec,codec,4);

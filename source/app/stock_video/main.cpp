@@ -6,6 +6,7 @@
 #include "vc5_decoder.h"
 #include "gpr_gvid.h"
 #include "gpr_bayer_lossless.h"
+#include "gpr_bayer_anscombe.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -127,6 +128,15 @@ int main(int argc, char **argv) {
         if (!decode.empty()) {
             if (!inputs.empty()) throw std::runtime_error("decode and encode are exclusive");
             auto data = read_file(decode);
+            if (data.size() >= 4 && !memcmp(data.data(), GPR_BAYER_ANSCOMBE_MAGIC, 4)) {
+                std::vector<uint16_t> pixels(size_t(width) * height);
+                if (gpr_bayer_anscombe_decode(data.data(), data.size(), pixels.data(),
+                                              width, height, sample_bits) != GPR_AN_OK)
+                    throw std::runtime_error("AN01 Anscombe decoder failed");
+                File out(output);
+                write_all(out.fd, pixels.data(), raw_size);
+                return 0;
+            }
             if (data.size() >= 4 && !memcmp(data.data(), GPR_BAYER_LOSSLESS_MAGIC, 4)) {
                 std::vector<uint16_t> pixels(size_t(width) * height);
                 if (gpr_bayer_lossless_decode(data.data(), data.size(), pixels.data(),
