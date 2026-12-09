@@ -2,6 +2,7 @@
 #ifndef GPR_CAPTURE_H
 #define GPR_CAPTURE_H
 #include "gpr_gvid.h"
+#include "gpr_bayer_anscombe.h"
 #include "vc5_preview.h"
 #ifdef __cplusplus
 extern "C" {
@@ -123,6 +124,12 @@ int gpr_capture_set_encoder_wait(gpr_capture *capture,gpr_capture_encoder_wait_f
  * Sensor/capture threads choose whether to wait, retry or record an overrun.
  */
 int gpr_capture_submit(gpr_capture *capture, const gpr_capture_frame *frame, uint32_t timeout_ms);
+/* Optional per-frame Poisson-Gaussian Anscombe calibration for "AN01" streams.
+ * Passing NULL for anscombe is identical to gpr_capture_submit() and uses
+ * gpr_anscombe_default_params(). Ignored when the stream codec is not AN01.
+ */
+int gpr_capture_submit_anscombe(gpr_capture *capture, const gpr_capture_frame *frame,
+                                const gpr_anscombe_params *anscombe, uint32_t timeout_ms);
 /* Drain accepted work. Caller owns filesystem durability. Flush allows later
  * submissions; finish closes submission, drains, writes END3 and waits until
  * both workers stop. No callback occurs after finish returns, even on error.

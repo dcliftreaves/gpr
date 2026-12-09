@@ -249,23 +249,14 @@ def extract(path, sample_bits, with_payload=False):
         return result
 
 
-def write(path, meta, payload, kind='dng'):
-    """Write uncompressed Bayer DNG or one-tile VC-5 GPR; preserve tag bytes."""
+def build_header(meta, payload_size, kind='dng'):
+    """Build exact TIFF/DNG/GPR header bytes (everything preceding payload) in memory."""
     groups = validate(meta)
-    if kind not in ('dng', 'gpr') or not payload:
+    if kind not in ('dng', 'gpr') or payload_size <= 0:
         raise ValueError('requires DNG RAW or GPR VC-5 payload')
     w, h = meta['width'], meta['height']
-    if kind == 'dng' and len(payload) != w*h*2:
+    if kind == 'dng' and payload_size != w*h*2:
         raise ValueError('unpacked Bayer payload size mismatch')
-    if kind == 'dng' and not samples_in_domain(payload,meta['sample_bits']):
-        raise ValueError('Bayer sample exceeds declared bit domain')
-    if kind == 'gpr' and (len(payload) < 4 or payload[:4] != b'VC-5'):
-        raise ValueError('requires stock VC-5 payload')
-    if kind == 'gpr':
-        header = b''.join(struct.pack('>HH', tag, value) for tag, value in
-                          ((12, 4), (20, w), (21, h), (84, 4), (106, 2), (107, 2), (108, 1), (102, 12)))
-        if payload[4:36] != header:
-            raise ValueError('requires matching stock four-channel RAW header/domain')
     image = dict(groups[0])
     def add(code, dtype, count, data): image[code] = record(code, dtype, count, data)
     def number(code, value, dtype=4): add(code, dtype, 1, struct.pack('<H' if dtype == 3 else '<I', value))
@@ -274,7 +265,7 @@ def write(path, meta, payload, kind='dng'):
     number(284, 1, 3)
     offset_tag = 324 if kind == 'gpr' else 273
     number(offset_tag, 0)
-    number(325 if kind == 'gpr' else 279, len(payload))
+    number(325 if kind == 'gpr' else 279, payload_size)
     if kind == 'gpr': number(322, w); number(323, h)
     else: number(278, h)
     add(305, 2, len(b'gpr-stock-media\0'), b'gpr-stock-media\0')
@@ -299,14 +290,36 @@ def write(path, meta, payload, kind='dng'):
         output.extend(bytes(4)); output_dirs.append(output)
     if (cursor+len(tail)) % 2: tail.append(0)
     payload_offset = cursor + len(tail)
-    if payload_offset + len(payload) >= 2**32:
+    if payload_offset + payload_size >= 2**32:
         raise ValueError('classic TIFF output exceeds 4 GiB')
     index = sorted(image).index(offset_tag)
     struct.pack_into('<I', output_dirs[0], 2+index*12+8, payload_offset)
+    hdr = bytearray(b'II*\0'+struct.pack('<I', 8))
+    for directory in output_dirs: hdr.extend(directory)
+    hdr.extend(tail)
+    return bytes(hdr)
+
+
+def write(path, meta, payload, kind='dng'):
+    """Write uncompressed Bayer DNG or one-tile VC-5 GPR; preserve tag bytes."""
+    validate(meta)
+    if kind not in ('dng', 'gpr') or not payload:
+        raise ValueError('requires DNG RAW or GPR VC-5 payload')
+    w, h = meta['width'], meta['height']
+    if kind == 'dng' and len(payload) != w*h*2:
+        raise ValueError('unpacked Bayer payload size mismatch')
+    if kind == 'dng' and not samples_in_domain(payload,meta['sample_bits']):
+        raise ValueError('Bayer sample exceeds declared bit domain')
+    if kind == 'gpr' and (len(payload) < 4 or payload[:4] != b'VC-5'):
+        raise ValueError('requires stock VC-5 payload')
+    if kind == 'gpr':
+        header = b''.join(struct.pack('>HH', tag, value) for tag, value in
+                          ((12, 4), (20, w), (21, h), (84, 4), (106, 2), (107, 2), (108, 1), (102, 12)))
+        if payload[4:36] != header:
+            raise ValueError('requires matching stock four-channel RAW header/domain')
+    hdr_bytes = build_header(meta, len(payload), kind)
     with Path(path).open('xb') as f:
-        f.write(b'II*\0'+struct.pack('<I', 8))
-        for directory in output_dirs: f.write(directory)
-        f.write(tail); f.write(payload)
+        f.write(hdr_bytes); f.write(payload)
 
 
 def main():

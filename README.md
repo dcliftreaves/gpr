@@ -15,7 +15,8 @@ CinemaDNG dumps 1,440 separate files per minute and chokes embedded storage. Eve
 | **License / Royalties** | Open | Closed / royalty-bearing | **Dual Apache-2.0 / MIT (zero royalties)** |
 | **Real-Time on Pi 5 (4K)** | Chokes storage/CPU | Unavailable | **24 fps `VC-5`, 24.4 fps `AN01`, 21.4 fps `BL01`** |
 | **Fidelity Modes** | Uncompressed / slow lossless | Fixed lossy | **3 explicit modes: `VC-5`, `AN01`, `BL01`** |
-| **Look & Post Interop** | External sidecars | Vendor-locked | **Embedded ACES 2.0 AMF + DNG / ProRes export** |
+| **Look & Post Interop** | External sidecars | Vendor-locked | **Zero-copy virtual CinemaDNG `mount` + ACES 2.0 AMF + `55 fps` ProRes** |
+| **Field Monitoring** | External recorder | Proprietary | **Built-in phone/browser HUD (`live`): focus peaking, zebras, histogram, REC** |
 
 ### Three Explicit Operating Points (Same Container)
 All measured on **Raspberry Pi 5** (`aarch64` Cortex-A76, real 4K 12-bit Bayer `3840×2160`):
@@ -39,8 +40,9 @@ ctest --preset raw-video-sdk -j4 --output-on-failure
 Use the unified **`tools/gpr_cam.py`** CLI for the full camera-to-Resolve workflow:
 
 ```sh
-# 1. Record a single crash-proof RAW clip (from Pi HQ camera via libcamera, or RAW fixture)
+# 1. Record a single crash-proof RAW clip (or launch the live phone/browser HUD with focus peaking!)
 python3 tools/gpr_cam.py record --codec an01 --output shot01.gvid --frames 120 --fps 24
+python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080
 
 # 2. Inspect integrity, codec, calibration, and embedded look
 python3 tools/gpr_cam.py inspect shot01.gvid
@@ -48,10 +50,11 @@ python3 tools/gpr_cam.py inspect shot01.gvid
 # 3. Recover verified frames after a power cut / battery pull
 python3 tools/gpr_cam.py recover cut_shot.gvid recovered.gvid
 
-# 4. Export calibrated DNGs + ACES 2.0 AMF look sidecar (for DaVinci Resolve / Lightroom)
+# 4. Mount as an instant zero-copy virtual CinemaDNG folder for DaVinci Resolve (or export DNG files)
+python3 tools/gpr_cam.py mount shot01.gvid /tmp/shot01_cinemadng
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
-# 5. Render a calibrated ProRes 422 HQ viewing master (neutral or with a gpr.look.v1 recipe)
+# 5. Stream-render a calibrated ProRes 422 HQ master via C++ gpr_render_pipe (~56 fps on Mac, zero temp TIFFs)
 python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --look look.json
 ```
 

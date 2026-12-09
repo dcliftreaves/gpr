@@ -88,6 +88,8 @@ struct Slot {
     const uint8_t *input = nullptr;
     gpr_capture_release_fn release = nullptr;
     void *release_user = nullptr;
+    bool has_anscombe = false;
+    gpr_anscombe_params anscombe = {};
 };
 }
 
@@ -204,7 +206,8 @@ struct gpr_capture {
                         if (buf) {
                             if (is_an01) {
                                 gpr_anscombe_params ap;
-                                gpr_anscombe_default_params(cfg.video.sample_bits,&ap);
+                                if (slot.has_anscombe) ap = slot.anscombe;
+                                else gpr_anscombe_default_params(cfg.video.sample_bits,&ap);
                                 enc_err=gpr_bayer_anscombe_encode(
                                     reinterpret_cast<const uint16_t *>(slot.input),
                                     cfg.video.width,cfg.video.height,cfg.video.sample_bits,
@@ -430,12 +433,19 @@ extern "C" int gpr_capture_create_with_encoder_rows(const gpr_capture_config *cf
     gpr_capture_preview_row_fn rows,void *row_user,gpr_capture **out) {
     return create_capture(cfg,"VC5\0",cb,encoded,encoded_user,nullptr,nullptr,rows,row_user,out);
 }
-extern "C" int gpr_capture_submit(gpr_capture *c,const gpr_capture_frame *frame,uint32_t timeout_ms) {
+extern "C" int gpr_capture_submit_anscombe(gpr_capture *c,const gpr_capture_frame *frame,
+                                           const gpr_anscombe_params *anscombe,uint32_t timeout_ms) {
     if (!c || !frame || !frame->data || frame->metadata_size>GPR_GVID_METADATA_LIMIT ||
         (frame->metadata_size && !frame->metadata) ||
         (frame->release && c->cfg.stride_bytes!=size_t(c->cfg.video.width)*2) ||
         frame->size_bytes < uint64_t(c->cfg.stride_bytes)*(c->cfg.video.height-1)+size_t(c->cfg.video.width)*2)
         return GPR_CAPTURE_INVALID;
+    if (anscombe) {
+        uint32_t max_val = (c->cfg.video.sample_bits == 16) ? 65535U : ((1U << c->cfg.video.sample_bits) - 1U);
+        if (anscombe->white_level <= anscombe->black_level || anscombe->white_level > max_val ||
+            !(anscombe->gain_alpha > 0.0f) || !(anscombe->read_sigma > 0.0f) || !(anscombe->step_sigma > 0.0f))
+            return GPR_CAPTURE_INVALID;
+    }
     try {
         auto deadline=Clock::now()+std::chrono::milliseconds(timeout_ms);
         std::unique_lock<std::timed_mutex> submission(c->submission,std::defer_lock);
@@ -473,6 +483,8 @@ extern "C" int gpr_capture_submit(gpr_capture *c,const gpr_capture_frame *frame,
             slot.input=slot.raw.data();
         }
         slot.release=frame->release; slot.release_user=frame->release_user;
+        slot.has_anscombe=(anscombe!=nullptr);
+        if (anscombe) slot.anscombe=*anscombe;
         slot.metadata.resize(frame->metadata_size);
         if (frame->metadata_size) std::memcpy(slot.metadata.data(),frame->metadata,frame->metadata_size);
         slot.index=frame->index; slot.timestamp=frame->timestamp_ns;
@@ -480,6 +492,9 @@ extern "C" int gpr_capture_submit(gpr_capture *c,const gpr_capture_frame *frame,
         ++c->stats.submitted; c->raw_queue.push_back(index); c->changed.notify_all();
         return GPR_CAPTURE_OK;
     } catch (...) { c->fail(GPR_CAPTURE_NOMEM); return GPR_CAPTURE_NOMEM; }
+}
+extern "C" int gpr_capture_submit(gpr_capture *c,const gpr_capture_frame *frame,uint32_t timeout_ms) {
+    return gpr_capture_submit_anscombe(c,frame,nullptr,timeout_ms);
 }
 extern "C" int gpr_capture_set_encoder_wait(gpr_capture *c,gpr_capture_encoder_wait_fn wait,void *user) {
     if (!c) return GPR_CAPTURE_INVALID;
