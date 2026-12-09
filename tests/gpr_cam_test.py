@@ -98,6 +98,41 @@ class GprCamTest(unittest.TestCase):
                 self.assertEqual(ren_info["look_name"], "cam-cli-test-look")
                 self.assertTrue(mov.is_file() and mov.stat().st_size > 1000)
 
+    def test_bggr_imx477_cfa_render(self):
+        """Verify BGGR (Raspberry Pi 5 IMX477 CFA) record + DNG export + ProRes render."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 128, 96, 12
+            # Uniform scene-neutral BGGR Bayer frame matching AsShotNeutral=(1/2, 1, 2/3)
+            raw_arr = np.full((h, w), 1024, dtype=np.uint16)
+            raw_arr[0::2, 0::2] = 700   # B
+            raw_arr[1::2, 1::2] = 530   # R
+            raw_path = root / "bggr.raw"
+            raw_arr.tofile(raw_path)
+            meta_path = root / "bggr_cal.json"
+            meta_path.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            clip = root / "bggr.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_path), "--source-metadata", str(meta_path),
+                "--output", str(clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+
+            if shutil.which("ffmpeg"):
+                mov = root / "bggr.mov"
+                ren_out = subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "render", str(clip),
+                    "--output", str(mov), "--decoder-bin", str(args.decoder),
+                ], check=True, capture_output=True, text=True)
+                ren_info = json.loads(ren_out.stdout)
+                self.assertEqual(ren_info["codec"], "bayer_lossless")
+                self.assertEqual(ren_info["frames"], 2)
+                self.assertTrue(mov.is_file() and mov.stat().st_size > 1000)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

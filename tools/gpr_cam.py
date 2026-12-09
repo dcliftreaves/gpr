@@ -95,11 +95,18 @@ def cmd_record(args):
                 "--codec", args.codec,
                 "--quality", args.quality,
                 "--frames", args.frames,
+                "--warmup-frames", args.warmup_frames,
                 "--fps", args.fps,
                 "--queue", args.queue,
             ]
             if args.width and args.height:
                 cmd += ["--width", args.width, "--height", args.height]
+            if args.shutter_us:
+                cmd += ["--shutter-us", args.shutter_us]
+            if args.gain:
+                cmd += ["--gain", args.gain]
+            if args.prefer_16bit:
+                cmd.append("--prefer-16bit")
             if clip_meta_path:
                 cmd += ["--clip-metadata", clip_meta_path]
             res = run(cmd)
@@ -226,11 +233,28 @@ def cmd_render(args):
         else:
             look = stock_look.default_look("neutral-reference", exposure_ev=0.0)
 
-        xyz_to_rec709 = np.array([
-            [ 3.2404542, -1.5371385, -0.4985314],
-            [-0.9692660,  1.8760108,  0.0415560],
-            [ 0.0556434, -0.2040259,  1.0572252],
+        # DNG ColorMatrix1 maps CIE XYZ (D50 PCS) -> raw camera RGB; Bradford-adapted XYZ(D50) -> Rec.709(D65):
+        d50_xyz = np.array([0.96422, 1.00000, 0.82521], dtype=np.float64)
+        xyz_d50_to_rec709 = np.array([
+            [ 3.1338561, -1.6168667, -0.4906146],
+            [-0.9787684,  1.9161415,  0.0334540],
+            [ 0.0719453, -0.2289914,  1.4052427],
         ], dtype=np.float64)
+
+        def interp_rb(plane, cy, cx):
+            h2, w2 = plane.shape
+            cp = np.pad(plane, 1, mode="edge")
+            dx = 1 if cx == 0 else 0
+            dy = 1 if cy == 0 else 0
+            out = np.empty((h2 * 2, w2 * 2), dtype=np.float32)
+            out[cy::2, cx::2] = cp[1:-1, 1:-1]
+            out[cy::2, 1 - cx::2] = 0.5 * (cp[1:-1, dx:dx + w2] + cp[1:-1, dx + 1:dx + 1 + w2])
+            out[1 - cy::2, cx::2] = 0.5 * (cp[dy:dy + h2, 1:-1] + cp[dy + 1:dy + 1 + h2, 1:-1])
+            out[1 - cy::2, 1 - cx::2] = 0.25 * (
+                cp[dy:dy + h2, dx:dx + w2] + cp[dy:dy + h2, dx + 1:dx + 1 + w2] +
+                cp[dy + 1:dy + 1 + h2, dx:dx + w2] + cp[dy + 1:dy + 1 + h2, dx + 1:dx + 1 + w2]
+            )
+            return out
 
         dngs = sorted(ext_dir.glob("*.dng"))
         if not dngs:
@@ -245,7 +269,8 @@ def cmd_render(args):
                 if 50721 in p.tags:
                     cm_raw = p.tags[50721].value
                     cm = np.array([cm_raw[2 * i] / cm_raw[2 * i + 1] for i in range(9)], dtype=np.float64).reshape(3, 3)
-                    m = xyz_to_rec709 @ np.linalg.inv(cm)
+                    raw_ref = np.maximum(cm @ d50_xyz, 1e-4)
+                    m = xyz_d50_to_rec709 @ np.linalg.inv(cm) @ np.diag(raw_ref)
                     m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
                 else:
                     m = np.eye(3, dtype=np.float32)
@@ -258,37 +283,20 @@ def cmd_render(args):
                 bayer = p.asarray()
 
             x = np.clip((bayer.astype(np.float32) - black) / max(1.0, white - black), 0.0, 1.0)
-            # Fast CFA-aware bilinear demosaic
+            # Full-resolution CFA-aware bilinear demosaic for RGGB, BGGR, GBRG, and GRBG
             cfa = hdr["bayer"]
-            xp = np.pad(x, 1, mode="reflect")
-            R, G, B = np.zeros_like(x), np.zeros_like(x), np.zeros_like(x)
-            # Map CFA phase offsets (row_parity, col_parity)
             pos = {ch: [] for ch in "RGB"}
             for i, ch in enumerate(cfa):
                 pos[ch].append((i // 2, i % 2))
             ry, rx = pos["R"][0]
             by, bx = pos["B"][0]
-            if cfa == "RGGB":
-                R[0::2, 0::2] = x[0::2, 0::2]
-                R[0::2, 1::2] = 0.5 * (xp[1:-1:2, 1:-1:2] + xp[1:-1:2, 3::2])
-                R[1::2, 0::2] = 0.5 * (xp[1:-1:2, 1:-1:2] + xp[3::2, 1:-1:2])
-                R[1::2, 1::2] = 0.25 * (xp[1:-1:2, 1:-1:2] + xp[1:-1:2, 3::2] + xp[3::2, 1:-1:2] + xp[3::2, 3::2])
-                B[1::2, 1::2] = x[1::2, 1::2]
-                B[1::2, 0::2] = 0.5 * (xp[2::2, 0:-2:2] + xp[2::2, 2::2])
-                B[0::2, 1::2] = 0.5 * (xp[0:-2:2, 2::2] + xp[2::2, 2::2])
-                B[0::2, 0::2] = 0.25 * (xp[0:-2:2, 0:-2:2] + xp[0:-2:2, 2::2] + xp[2::2, 0:-2:2] + xp[2::2, 2::2])
-                G[0::2, 1::2] = x[0::2, 1::2]
-                G[1::2, 0::2] = x[1::2, 0::2]
-                G[0::2, 0::2] = 0.25 * (xp[0:-2:2, 1:-1:2] + xp[2::2, 1:-1:2] + xp[1:-1:2, 0:-2:2] + xp[1:-1:2, 2::2])
-                G[1::2, 1::2] = 0.25 * (xp[1:-1:2, 2::2] + xp[3::2, 2::2] + xp[2::2, 1:-1:2] + xp[2::2, 3::2])
-            else:
-                r_sub = x[ry::2, rx::2]
-                b_sub = x[by::2, bx::2]
-                (gy0, gx0), (gy1, gx1) = pos["G"]
-                g_sub = 0.5 * (x[gy0::2, gx0::2] + x[gy1::2, gx1::2])
-                R = np.repeat(np.repeat(r_sub, 2, axis=0), 2, axis=1)
-                G = np.repeat(np.repeat(g_sub, 2, axis=0), 2, axis=1)
-                B = np.repeat(np.repeat(b_sub, 2, axis=0), 2, axis=1)
+            R = interp_rb(x[ry::2, rx::2], ry, rx)
+            B = interp_rb(x[by::2, bx::2], by, bx)
+            xp = np.pad(x, 1, mode="edge")
+            g4 = 0.25 * (xp[:-2, 1:-1] + xp[2:, 1:-1] + xp[1:-1, :-2] + xp[1:-1, 2:])
+            G = x.copy()
+            G[ry::2, rx::2] = g4[ry::2, rx::2]
+            G[by::2, bx::2] = g4[by::2, bx::2]
 
             rgb = np.stack([R * wb[0], G * wb[1], B * wb[2]], axis=-1)
             lin = np.clip(np.tensordot(rgb, m.T, axes=1), 0.0, 4.0)
@@ -327,10 +335,14 @@ def main():
     r.add_argument("--codec", choices=("vc5", "an01", "bl01"), default="an01")
     r.add_argument("--quality", type=int, choices=range(6), default=3)
     r.add_argument("--frames", type=int, default=120)
+    r.add_argument("--warmup-frames", type=int, default=15)
     r.add_argument("--fps", type=int, default=24)
     r.add_argument("--queue", type=int, default=8)
     r.add_argument("--width", type=int, default=0)
     r.add_argument("--height", type=int, default=0)
+    r.add_argument("--shutter-us", type=int, default=0, help="Manual shutter speed in microseconds (0 = AE)")
+    r.add_argument("--gain", type=float, default=0.0, help="Manual analogue gain (0 = AGC)")
+    r.add_argument("--prefer-16bit", action="store_true", help="Keep 16-bit RP1 CFE words instead of native 12-bit")
     r.add_argument("--cfa", default="RGGB")
     r.add_argument("--sample-bits", type=int, choices=(12, 14, 16), default=12)
     r.add_argument("--workspace-mib", type=int, default=128)
