@@ -13,19 +13,20 @@ CinemaDNG dumps 1,440 separate files per minute and chokes embedded storage. Eve
 | **Container** | Folder of 1,440 files/min | Single file | **Single crash-proof `.gvid` file** |
 | **Power-Loss Recovery** | Fragile | Varies | **Per-frame CRCs + `END3` + prefix recovery** |
 | **License / Royalties** | Open | Closed / royalty-bearing | **Dual Apache-2.0 / MIT (zero royalties)** |
-| **Real-Time on Pi 5 (4K)** | Chokes storage/CPU | Unavailable | **24 fps `VC-5`, 24.4 fps `AN01`, 21.4 fps `BL01`** |
-| **Fidelity Modes** | Uncompressed / slow lossless | Fixed lossy | **3 explicit modes: `VC-5`, `AN01`, `BL01`** |
-| **Look & Post Interop** | External sidecars | Vendor-locked | **Zero-copy virtual CinemaDNG `mount` + ACES 2.0 AMF + `55 fps` ProRes** |
+| **Real-Time on Pi 5 (IMX477)** | Chokes storage/CPU | Unavailable | **24–50 fps `VC-5` / `AN02` / `AN01` / `BL01` (0 overruns)** |
+| **Fidelity Modes** | Uncompressed / slow lossless | Fixed lossy | **4 explicit modes: `VC-5`, `AN02`, `AN01`, `BL01`** |
+| **Look & Post Interop** | External sidecars | Vendor-locked | **Zero-copy virtual CinemaDNG `mount` + ACES 2.0 AMF + Hamilton-Adams ProRes** |
 | **Field Monitoring** | External recorder | Proprietary | **Built-in phone/browser HUD (`live`): focus peaking, zebras, histogram, REC** |
 
-### Three Explicit Operating Points (Same Container)
-All measured on **Raspberry Pi 5** (`aarch64` Cortex-A76, real 4K 12-bit Bayer `3840×2160`):
+### Four Explicit Operating Points (Same Container)
+Measured on **Raspberry Pi 5** (`aarch64` Cortex-A76, live Sony IMX477 12-bit RAW + 4K12 replay):
 
-| Codec (`--codec`) | What It Does | Pi 5 4K12 Rate | Pi 5 4K12 Speed (Encode / Decode) | Best For |
-| :--- | :--- | ---: | ---: | :--- |
-| **`vc5`** | Stock-compatible VC-5 wavelet | ~0.5–2.3 bps | **61 fps** (16.3 ms) / real-time | Maximum recording time, legacy GoPro GPR compat |
-| **`an01`** | Photon-noise-optimal Generalized Anscombe (`0.5σ`) | **2.90 bps (5.5×)** | **24.4 fps** (41.0 ms) / **30.8 fps** | **Zero-bias, <1% SNR penalty** cinema & 16-bit sensors |
-| **`bl01`** | 4-thread MED + adaptive Golomb-Rice lossless | **5.72 bps (2.8×)** | **21.4 fps** (46.6 ms) / **29.5 fps** | **100% bit-exact** archival plates, darks/flats, VFX |
+| Codec (`--codec`) | What It Does | Live IMX477 `2028×1520` @ 24 fps | Live Pi 5 Max Verified Modes (0 Overruns) | Best For |
+| :--- | :--- | ---: | :--- | :--- |
+| **`vc5`** | Stock-compatible VC-5 wavelet | **14.7 MB/s (`1.59 bps`, 7.5×)** | `2028×1520` @ 40 fps, `2028×1080` @ 50 fps, 4K @ 61 fps | Maximum recording time, legacy GoPro GPR compat |
+| **`an02`** | **Wavelet + Generalized Anscombe** (3-level 5/3 + Mäkitalo-Foi inverse) | **15.9 MB/s (`1.72 bps`, 7.0×)** | **`2028×1520` @ 24–35 fps, `2028×1080` @ 50 fps, 12.3 MP @ 10 fps** | **SD-card cinema RAW (~2.2× smaller than `AN01`, zero bias)** |
+| **`an01`** | Photon-noise-optimal Generalized Anscombe (`0.5σ` MED+GR) | **35.7 MB/s (`3.86 bps`, 3.1–5.5×)** | `2028×1520` @ 40 fps, `2028×1080` @ 50 fps, 12.3 MP @ 10 fps | **Single-pixel `<1%` SNR penalty** cinema & 16-bit sensors |
+| **`bl01`** | 4-thread MED + adaptive Golomb-Rice lossless | **56.9 MB/s (`6.16 bps`, 2.0–2.8×)** | `2028×1520` @ 40 fps, `2028×1080` @ 50 fps, 12.3 MP @ 10 fps | **100% bit-exact** archival plates, darks/flats, VFX |
 
 ---
 
@@ -41,8 +42,8 @@ Use the unified **`tools/gpr_cam.py`** CLI for the full camera-to-Resolve workfl
 
 ```sh
 # 1. Record a single crash-proof RAW clip (or launch the live phone/browser HUD with focus peaking!)
-python3 tools/gpr_cam.py record --codec an01 --output shot01.gvid --frames 120 --fps 24
-python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080
+python3 tools/gpr_cam.py record --codec an02 --output shot01.gvid --frames 120 --fps 24
+python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080 --codec an02
 
 # 2. Inspect integrity, codec, calibration, and embedded look
 python3 tools/gpr_cam.py inspect shot01.gvid
@@ -54,8 +55,9 @@ python3 tools/gpr_cam.py recover cut_shot.gvid recovered.gvid
 python3 tools/gpr_cam.py mount shot01.gvid /tmp/shot01_cinemadng
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
-# 5. Stream-render a calibrated ProRes 422 HQ master via C++ gpr_render_pipe (~56 fps on Mac, zero temp TIFFs)
-python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --look look.json
+# 5. Stream-render a calibrated ProRes 422 HQ master via C++ gpr_render_pipe
+#    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + DNG GainMap flat-fielding)
+python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --look look.json
 ```
 
 ---

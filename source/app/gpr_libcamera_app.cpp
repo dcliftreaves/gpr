@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -182,10 +183,10 @@ static std::string pack_tiff_record(uint32_t code, uint32_t type, uint32_t count
         return "{}";
     }
     std::string b64 = b64_encode(comp.data(), (size_t)comp_cap);
-    char buf[768];
-    std::snprintf(buf, sizeof(buf), "{\"code\":%u,\"type\":%u,\"count\":%u,\"data\":\"%s\"}",
-                  code, type, count, b64.c_str());
-    return std::string(buf);
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "{\"code\":%u,\"type\":%u,\"count\":%u,\"data\":\"",
+                  code, type, count);
+    return std::string(hdr) + b64 + "\"}";
 }
 
 static void put_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
@@ -198,10 +199,135 @@ static void put_f64_le(uint8_t *p, double v) {
     std::memcpy(&bits, &v, sizeof(bits));
     for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(bits >> (8 * i));
 }
+static void put_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static void put_f32_be(uint8_t *p, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    put_u32_be(p, bits);
+}
+static void put_f64_be(uint8_t *p, double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(bits >> (56 - 8 * i));
+}
+
+/* Parse PiSP IMX477 32x32 luminance_lut into a pre-packed DNG 1.4 OpcodeList2 (51009) 16x16 GainMap tag. */
+static std::string build_imx477_lens_shading_tag(const std::string &camera_id,
+                                                 uint32_t width, uint32_t height) {
+    if (camera_id.find("imx477") == std::string::npos) return "";
+    FILE *f = std::fopen("/usr/share/libcamera/ipa/rpi/pisp/imx477.json", "rb");
+    if (!f) f = std::fopen("/usr/share/libcamera/ipa/rpi/vc4/imx477.json", "rb");
+    if (!f) return "";
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 2 * 1024 * 1024) { std::fclose(f); return ""; }
+    std::string txt((size_t)sz, '\0');
+    if (std::fread(&txt[0], 1, (size_t)sz, f) != (size_t)sz) { std::fclose(f); return ""; }
+    std::fclose(f);
+
+    float strength = 0.8f;
+    size_t sp = txt.find("\"luminance_strength\"");
+    if (sp != std::string::npos) {
+        size_t col = txt.find(':', sp);
+        if (col != std::string::npos) {
+            float sv = std::strtof(txt.c_str() + col + 1, nullptr);
+            if (sv >= 0.0f && sv <= 1.0f) strength = sv;
+        }
+    }
+    size_t lp = txt.find("\"luminance_lut\"");
+    if (lp == std::string::npos) return "";
+    size_t brk = txt.find('[', lp);
+    if (brk == std::string::npos) return "";
+
+    std::vector<float> lut;
+    lut.reserve(1024);
+    const char *p = txt.c_str() + brk + 1;
+    while (*p && *p != ']') {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) ++p;
+        if (*p == ']' || !*p) break;
+        char *end = nullptr;
+        float val = std::strtof(p, &end);
+        if (end == p) break;
+        lut.push_back(val);
+        p = end;
+    }
+
+    uint32_t src_r = 0, src_c = 0;
+    if (lut.size() == 1024U) { src_r = 32; src_c = 32; }
+    else if (lut.size() == 192U) { src_r = 12; src_c = 16; }
+    else return "";
+
+    const uint32_t dst_r = (src_r == 32) ? 16U : src_r;
+    const uint32_t dst_c = (src_c == 32) ? 16U : src_c;
+    std::vector<float> grid(dst_r * dst_c, 1.0f);
+    for (uint32_t r = 0; r < dst_r; ++r) {
+        for (uint32_t c = 0; c < dst_c; ++c) {
+            float v = 1.0f;
+            if (src_r == 32) {
+                float fy = (float)r * 31.0f / 15.0f;
+                float fx = (float)c * 31.0f / 15.0f;
+                uint32_t r0 = std::min(30U, (uint32_t)fy), r1 = r0 + 1U;
+                uint32_t c0 = std::min(30U, (uint32_t)fx), c1 = c0 + 1U;
+                float ty = fy - (float)r0, tx = fx - (float)c0;
+                float top = lut[r0 * 32 + c0] + tx * (lut[r0 * 32 + c1] - lut[r0 * 32 + c0]);
+                float bot = lut[r1 * 32 + c0] + tx * (lut[r1 * 32 + c1] - lut[r1 * 32 + c0]);
+                v = top + ty * (bot - top);
+            } else {
+                v = lut[r * src_c + c];
+            }
+            grid[r * dst_c + c] = 1.0f + strength * (v - 1.0f);
+        }
+    }
+    float c_ref = 0.25f * (grid[(dst_r / 2 - 1) * dst_c + (dst_c / 2 - 1)] +
+                           grid[(dst_r / 2 - 1) * dst_c + (dst_c / 2)] +
+                           grid[(dst_r / 2) * dst_c + (dst_c / 2 - 1)] +
+                           grid[(dst_r / 2) * dst_c + (dst_c / 2)]);
+    if (c_ref <= 0.01f) c_ref = 1.0f;
+    for (float &gv : grid) gv = std::max(0.25f, std::min(4.0f, gv / c_ref));
+
+    const uint32_t body_len = 76U + (uint32_t)grid.size() * 4U;
+    std::vector<uint8_t> op(20U + body_len, 0);
+    put_u32_be(op.data() + 0, 1U);           /* 1 opcode */
+    put_u32_be(op.data() + 4, 9U);           /* GainMap = 9 */
+    put_u32_be(op.data() + 8, 0x01040000U);  /* DNG 1.4 */
+    put_u32_be(op.data() + 12, 0U);          /* flags */
+    put_u32_be(op.data() + 16, body_len);
+    uint8_t *b = op.data() + 20;
+    put_u32_be(b + 0, 0U); put_u32_be(b + 4, 0U);
+    put_u32_be(b + 8, height); put_u32_be(b + 12, width);
+    put_u32_be(b + 16, 0U); put_u32_be(b + 20, 1U);
+    put_u32_be(b + 24, 1U); put_u32_be(b + 28, 1U);
+    put_u32_be(b + 32, dst_r); put_u32_be(b + 36, dst_c);
+    put_f64_be(b + 40, 1.0 / (double)(dst_r - 1));
+    put_f64_be(b + 48, 1.0 / (double)(dst_c - 1));
+    put_f64_be(b + 56, 0.0); put_f64_be(b + 64, 0.0);
+    put_u32_be(b + 72, 1U);
+    for (size_t i = 0; i < grid.size(); ++i) put_f32_be(b + 76 + i * 4U, grid[i]);
+    return pack_tiff_record(51009, 7, (uint32_t)op.size(), op.data(), op.size());
+}
+
+static uint32_t scan_highest_take_index(const char *dir_path) {
+    if (!dir_path) return 0;
+    DIR *d = ::opendir(dir_path);
+    if (!d) return 0;
+    uint32_t max_idx = 0;
+    while (struct dirent *ent = ::readdir(d)) {
+        unsigned idx = 0;
+        if (std::sscanf(ent->d_name, "take_%u_", &idx) == 1 && idx > max_idx) {
+            max_idx = idx;
+        }
+    }
+    ::closedir(d);
+    return max_idx;
+}
 
 static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint32_t sample_bits,
                                           const char *cfa, const gpr_anscombe_params &ap,
-                                          float gain_r, float gain_b) {
+                                          float gain_r, float gain_b,
+                                          const std::string &lens_shading_tag) {
     std::vector<std::string> tags;
     const char make[] = "Raspberry Pi";
     const char model[] = "Raspberry Pi HQ Camera IMX477";
@@ -263,6 +389,9 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
     for (int plane = 0; plane < 4; ++plane) {
         put_f64_le(np_bytes + plane * 16, dng_s);
         put_f64_le(np_bytes + plane * 16 + 8, dng_o);
+    }
+    if (!lens_shading_tag.empty()) {
+        tags.push_back(lens_shading_tag);
     }
     tags.push_back(pack_tiff_record(51041, 12, 8, np_bytes, 64));
 
@@ -459,6 +588,7 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
     <div class="row">
       <span class="lbl">Codec</span>
       <select id="selCodec" onchange="ctrl('codec',this.value)">
+        <option value="an02">AN02 (Wavelet Photon-Optimal)</option>
         <option value="an01">AN01 (Photon-Optimal)</option>
         <option value="bl01">BL01 (Bit-Exact Lossless)</option>
         <option value="vc5">VC-5 Q3 (Fast Wavelet)</option>
@@ -527,6 +657,10 @@ async function poll(){
   }catch(e){}
 }
 setInterval(poll,350); poll();
+const vfEl=document.getElementById('vf');
+function reconnectStream(){ vfEl.src='/stream.mjpg?t='+Date.now(); }
+vfEl.addEventListener('error',()=>setTimeout(reconnectStream,600));
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) reconnectStream(); });
 </script></body></html>)HTML";
 
 struct MonitorState {
@@ -712,6 +846,7 @@ int main(int argc, char **argv) {
     float manual_gain = 0.0f;
     bool prefer_12bit = true;
     bool live_daemon = false;
+    bool embed_lens_shading = true;
     uint16_t http_port = 0;
     NoiseCalibrationOverrides noise_ov{};
 
@@ -736,13 +871,14 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--noise-read-int") && i + 1 < argc) noise_ov.read_intercept = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--http-port") && i + 1 < argc) http_port = (uint16_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--live")) live_daemon = true;
+        else if (!std::strcmp(argv[i], "--no-lens-shading")) embed_lens_shading = false;
         else if (!std::strcmp(argv[i], "--prefer-16bit")) prefer_12bit = false;
         else if (!std::strcmp(argv[i], "--help")) {
             std::printf(
                 "usage: gpr_libcamera_app (--output clip.gvid | --live --output-dir /mnt/ssd/takes --http-port 8080)\n"
-                "  [--codec an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
+                "  [--codec an02|an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
                 "  [--fps 24] [--quality 3] [--queue 12] [--shutter-us 0] [--gain 0.0]\n"
-                "  [--step-sigma 0.50] [--audio-device plughw:1,0] [--prefer-16bit] [--clip-metadata meta.json]\n");
+                "  [--step-sigma 0.50] [--no-lens-shading] [--audio-device plughw:1,0] [--prefer-16bit]\n");
             return 0;
         }
     }
@@ -750,13 +886,14 @@ int main(int argc, char **argv) {
     auto parse_codec = [](const std::string &s, char out4[4]) -> bool {
         if (s == "bl01" || s == "BL01") { std::memcpy(out4, "BL01", 4); return true; }
         if (s == "an01" || s == "AN01") { std::memcpy(out4, "AN01", 4); return true; }
+        if (s == "an02" || s == "AN02") { std::memcpy(out4, "AN02", 4); return true; }
         if (s == "vc5"  || s == "VC5")  { std::memcpy(out4, "VC5\0", 4); return true; }
         return false;
     };
 
     char initial_codec[4]{};
     if (!parse_codec(codec_arg, initial_codec)) {
-        std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, or bl01)\n", codec_arg);
+        std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, an02, or bl01)\n", codec_arg);
         return 1;
     }
     if (live_daemon && http_port == 0) http_port = 8080;
@@ -914,6 +1051,10 @@ int main(int argc, char **argv) {
     mon.codec_str = (initial_codec[0] == 'V') ? "VC5" : std::string(initial_codec, 4);
     mon.manual_shutter_us.store(shutter_us);
     mon.manual_gain_x100.store((int32_t)std::lround(manual_gain * 100.0f));
+    if (live_daemon) mon.take_index = scan_highest_take_index(output_dir);
+    const std::string lens_shading_tag = embed_lens_shading
+        ? build_imx477_lens_shading_tag(camera_id_str, raw_width, raw_height)
+        : "";
 
     /* Active take state (protected by take_mu). */
     std::mutex take_mu;
@@ -1191,7 +1332,7 @@ int main(int argc, char **argv) {
                                 }
                                 std::string probe_dir = live_daemon ? std::string(output_dir) : std::string(output_path);
                                 uint64_t free_b = query_disk_free_bytes(probe_dir);
-                                double bps_est = (cstr == "VC5") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50);
+                                double bps_est = (cstr == "VC5" || cstr == "AN02") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50);
                                 double bytes_per_sec = ((double)raw_width * raw_height * bps_est / 8.0) * fps;
                                 double est_min = (bytes_per_sec > 1.0) ? ((double)free_b / bytes_per_sec / 60.0) : 0.0;
 
@@ -1322,7 +1463,7 @@ int main(int argc, char **argv) {
                         last_anscombe = ap;
 
                         std::string dng_meta = build_dng_raw_metadata(
-                            raw_width, raw_height, output_sample_bits, mapped.cfa, ap, cgr, cgb);
+                            raw_width, raw_height, output_sample_bits, mapped.cfa, ap, cgr, cgb, lens_shading_tag);
                         char hdr_json[440];
                         std::snprintf(hdr_json, sizeof(hdr_json),
                             "{\"sensor_sequence\":%u,\"sensor_timestamp_ns\":%llu,\"exposure_us\":%lld,"

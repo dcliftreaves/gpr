@@ -43,7 +43,8 @@ struct gpr_gvid_reader {
         bool is_vc5=!std::memcmp(h+8,"VC5\0",4);
         bool is_bl01=(info.version==3 && !std::memcmp(h+8,"BL01",4));
         bool is_an01=(info.version==3 && !std::memcmp(h+8,"AN01",4));
-        require(is_vc5 || is_bl01 || is_an01);
+        bool is_an02=(info.version==3 && !std::memcmp(h+8,"AN02",4));
+        require(is_vc5 || is_bl01 || is_an01 || is_an02);
         std::memcpy(info.codec,h+8,4);
         auto &v=info.video;
         v.width=uint32_t(le(h+12,4)); v.height=uint32_t(le(h+16,4));

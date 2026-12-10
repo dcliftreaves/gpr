@@ -47,8 +47,10 @@ def read_header(f):
         codec_name = "bayer_lossless"
     elif version == 3 and codec == b"AN01":
         codec_name = "bayer_anscombe"
+    elif version == 3 and codec == b"AN02":
+        codec_name = "bayer_anscombe_wavelet"
     else:
-        raise ValueError("unsupported GVID codec (requires stock VC-5 v2/v3, BL01 v3, or AN01 v3)")
+        raise ValueError("unsupported GVID codec (requires stock VC-5 v2/v3, BL01 v3, AN01 v3, or AN02 v3)")
     if version == 2 and (bayer, bits, fs, reserved) != (b"RGGB", 14, 32, bytes(20)):
         raise ValueError("unsupported GVID v2 profile")
     geometry = valid_v3_geometry(w, h)
