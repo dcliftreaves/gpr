@@ -1,39 +1,57 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
-/* Production libcamera -> gpr_capture adapter for Linux / Raspberry Pi 5.
+/* Production libcamera -> gpr_capture cinema adapter & live web viewfinder for Raspberry Pi 5.
  *
  * Features:
- * - Negotiates uncompressed Bayer RAW (12-bit CSI-2 packed or 16-bit unpacked on Pi 5 RP1)
- * - Runs an auxiliary ISP Viewfinder stream so PiSP IPA executes real-time AE/AGC & AWB
- * - Locks frame rate via FrameDurationLimits (plus optional manual --shutter-us / --gain)
- * - Warms up AE/AWB before recording (--warmup-frames, default 15)
- * - Embeds self-contained gpr.raw_metadata.v1 DNG calibration (BlackLevel, WhiteLevel,
- *   IMX477 ColorMatrix1, live AsShotNeutral from AWB ColourGains, Make/Model) per frame
- *   so `gpr_cam.py export` and `gpr_cam.py render` work immediately without external sidecars.
+ * - Negotiates uncompressed Bayer RAW (12-bit CSI-2 packed or 16-bit RP1 BYR2 -> native 12-bit)
+ * - Runs an auxiliary 640x480 ISP Viewfinder stream so PiSP IPA executes live AE/AGC & AWB
+ * - Empirically calibrated gain-adaptive Poisson-Gaussian noise model for Sony IMX477
+ *   (2x2 binned & full 12.3MP), driving both per-frame AN01 Anscombe encoding and
+ *   DNG 1.4 NoiseProfile (tag 51041)
+ * - Optional zero-dependency HTTP MJPEG live viewfinder (--http-port 8080 / --live) with:
+ *   focus peaking, numeric focus-peak meter, highlight zebras, 32-bin RGB histogram,
+ *   live shutter/ISO/AWB controls, SSD runtime telemetry, and multi-take Record/Stop
+ * - Optional synchronized ALSA WAV audio sidecar (--audio-device) aligned to CLOCK_BOOTTIME
  */
 #include "gpr_capture.h"
 #include "gpr_gvid.h"
+
+#define TJE_IMPLEMENTATION
+#include "tiny_jpeg.h"
 
 #include <libcamera/libcamera.h>
 #include <libcamera/control_ids.h>
 #include <libcamera/formats.h>
 
+#include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
 
 namespace {
+
+static std::atomic<bool> g_sigint{false};
+static void handle_sigint(int) { g_sigint.store(true); }
 
 struct RawFormatMap {
     libcamera::PixelFormat fmt;
@@ -97,6 +115,47 @@ static void downshift_16_to_12(const uint8_t *src, size_t stride, uint16_t *dst,
     }
 }
 
+struct NoiseCalibrationOverrides {
+    float step_sigma = 0.50f;
+    float alpha_per_gain = 0.0f;   /* 0 = auto sensor model */
+    float read_slope = 0.0f;
+    float read_intercept = 0.0f;
+};
+
+/* Empirically calibrated Poisson-Gaussian noise curve (measured via temporal PTC on Pi 5 IMX477). */
+static gpr_anscombe_params compute_sensor_anscombe(const std::string &camera_id,
+                                                   uint32_t width, uint32_t sample_bits,
+                                                   uint32_t black_adu, float analogue_gain,
+                                                   const NoiseCalibrationOverrides &ov) {
+    float g = (analogue_gain > 0.1f && analogue_gain < 256.0f) ? analogue_gain : 1.0f;
+    float alpha_12 = 0.25f * g;
+    float read_12 = 0.50f * g + 1.00f;
+
+    if (ov.alpha_per_gain > 0.0f) {
+        alpha_12 = ov.alpha_per_gain * g;
+        read_12 = ov.read_slope * g + std::max(0.1f, ov.read_intercept);
+    } else if (camera_id.find("imx477") != std::string::npos) {
+        if (width <= 2028U) {
+            /* 2x2 charge-averaged binned mode (2028x1520 / 2028x1080 / 1332x990) */
+            alpha_12 = 0.0947f * g;
+            read_12  = 0.2600f * g + 0.8200f;
+        } else {
+            /* Unbinned full 12.3 MP sensor readout (4056x3040) */
+            alpha_12 = 0.4180f * g;
+            read_12  = 0.7000f * g + 0.8500f;
+        }
+    }
+
+    float domain_scale = (sample_bits >= 12U) ? (float)(1U << (sample_bits - 12U)) : 1.0f;
+    gpr_anscombe_params ap{};
+    ap.black_level = black_adu;
+    ap.white_level = (sample_bits == 16U) ? 65535U : ((1U << sample_bits) - 1U);
+    ap.gain_alpha = std::max(0.005f, alpha_12 * domain_scale);
+    ap.read_sigma = std::max(0.10f, read_12 * domain_scale);
+    ap.step_sigma = (ov.step_sigma > 0.05f && ov.step_sigma <= 4.0f) ? ov.step_sigma : 0.50f;
+    return ap;
+}
+
 /* Base64 + zlib helper matching tools/raw_media.py record() format. */
 static std::string b64_encode(const uint8_t *data, size_t len) {
     static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -123,7 +182,7 @@ static std::string pack_tiff_record(uint32_t code, uint32_t type, uint32_t count
         return "{}";
     }
     std::string b64 = b64_encode(comp.data(), (size_t)comp_cap);
-    char buf[512];
+    char buf[768];
     std::snprintf(buf, sizeof(buf), "{\"code\":%u,\"type\":%u,\"count\":%u,\"data\":\"%s\"}",
                   code, type, count, b64.c_str());
     return std::string(buf);
@@ -134,9 +193,14 @@ static void put_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 static void put_i32_le(uint8_t *p, int32_t v) { put_u32_le(p, (uint32_t)v); }
+static void put_f64_le(uint8_t *p, double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(bits >> (8 * i));
+}
 
 static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint32_t sample_bits,
-                                          const char *cfa, uint32_t black_adu,
+                                          const char *cfa, const gpr_anscombe_params &ap,
                                           float gain_r, float gain_b) {
     std::vector<std::string> tags;
     const char make[] = "Raspberry Pi";
@@ -163,14 +227,13 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
     uint8_t bl_dim[4]; put_u16_le(bl_dim, 1); put_u16_le(bl_dim + 2, 1);
     tags.push_back(pack_tiff_record(50713, 3, 2, bl_dim, 4));
 
-    uint8_t bl_val[4]; put_u32_le(bl_val, black_adu);
+    uint8_t bl_val[4]; put_u32_le(bl_val, ap.black_level);
     tags.push_back(pack_tiff_record(50714, 4, 1, bl_val, 4));
 
-    uint32_t white_adu = (sample_bits == 16) ? 65535U : ((1U << sample_bits) - 1U);
-    uint8_t wl_val[4]; put_u32_le(wl_val, white_adu);
+    uint8_t wl_val[4]; put_u32_le(wl_val, ap.white_level);
     tags.push_back(pack_tiff_record(50717, 4, 1, wl_val, 4));
 
-    /* Calibrated Sony IMX477 D65 ColorMatrix1 (XYZ -> CameraRGB, scaled x10000). */
+    /* Calibrated Sony IMX477 ColorMatrix1 (XYZ D50 PCS -> CameraRGB, scaled x10000). */
     const int32_t cm1_num[9] = { 8545, -2891, -708, -3656, 11725, 2219, -592, 1732, 5412 };
     uint8_t cm1[72];
     for (int i = 0; i < 9; ++i) {
@@ -189,6 +252,19 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
     put_u32_le(asn + 8, 10000U); put_u32_le(asn + 12, 10000U);
     put_u32_le(asn + 16, 10000U); put_u32_le(asn + 20, (uint32_t)std::lround(gain_b * 10000.0f));
     tags.push_back(pack_tiff_record(50728, 5, 3, asn, 24));
+
+    /* DNG 1.4 NoiseProfile (tag 51041, DOUBLE=12, 4 CFA planes x [S, O] = 8 doubles):
+     * Var(x) = S * x + O for normalized x in [0, 1].
+     */
+    double span = std::max(1.0, (double)ap.white_level - (double)ap.black_level);
+    double dng_s = (double)ap.gain_alpha / span;
+    double dng_o = ((double)ap.read_sigma / span) * ((double)ap.read_sigma / span);
+    uint8_t np_bytes[64];
+    for (int plane = 0; plane < 4; ++plane) {
+        put_f64_le(np_bytes + plane * 16, dng_s);
+        put_f64_le(np_bytes + plane * 16 + 8, dng_o);
+    }
+    tags.push_back(pack_tiff_record(51041, 12, 8, np_bytes, 64));
 
     std::string json = "{\"schema\":\"gpr.raw_metadata.v1\",\"width\":" + std::to_string(width) +
                        ",\"height\":" + std::to_string(height) +
@@ -217,12 +293,415 @@ struct FileSink {
     }
 };
 
+static uint64_t clock_ns(clockid_t cid) {
+    struct timespec ts{};
+    if (::clock_gettime(cid, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+struct AudioRecorder {
+    pid_t pid = -1;
+    std::string wav_path;
+    std::string sync_path;
+    std::string device;
+    uint64_t start_boottime_ns = 0;
+    uint64_t start_monotonic_ns = 0;
+
+    bool start(const std::string &clip_path, const std::string &alsa_dev) {
+        if (alsa_dev.empty()) return false;
+        device = alsa_dev;
+        wav_path = clip_path + ".wav";
+        sync_path = clip_path + ".audio_sync.json";
+        start_boottime_ns = clock_ns(CLOCK_BOOTTIME);
+        start_monotonic_ns = clock_ns(CLOCK_MONOTONIC);
+        pid_t child = ::fork();
+        if (child == 0) {
+            ::execlp("arecord", "arecord", "-q", "-D", device.c_str(),
+                     "-f", "S16_LE", "-c", "2", "-r", "48000", "-t", "wav",
+                     wav_path.c_str(), (char *)nullptr);
+            _exit(127);
+        }
+        if (child < 0) return false;
+        pid = child;
+        return true;
+    }
+
+    void stop(uint64_t first_video_ts_ns, uint64_t frames_written) {
+        if (pid <= 0) return;
+        ::kill(pid, SIGINT);
+        int status = 0;
+        ::waitpid(pid, &status, 0);
+        pid = -1;
+        FILE *f = std::fopen(sync_path.c_str(), "wb");
+        if (f) {
+            int64_t offset_ns = (first_video_ts_ns > 0 && start_boottime_ns > 0)
+                                ? ((int64_t)first_video_ts_ns - (int64_t)start_boottime_ns) : 0;
+            std::fprintf(f,
+                "{\n  \"schema\": \"gpr.audio_sync.v1\",\n"
+                "  \"wav_path\": \"%s\",\n  \"alsa_device\": \"%s\",\n"
+                "  \"sample_rate_hz\": 48000,\n  \"channels\": 2,\n  \"format\": \"S16_LE\",\n"
+                "  \"audio_start_boottime_ns\": %llu,\n  \"first_video_sensor_ts_ns\": %llu,\n"
+                "  \"video_minus_audio_offset_ms\": %.3f,\n  \"video_frames\": %llu\n}\n",
+                wav_path.c_str(), device.c_str(),
+                (unsigned long long)start_boottime_ns,
+                (unsigned long long)first_video_ts_ns,
+                (double)offset_ns / 1e6,
+                (unsigned long long)frames_written);
+            std::fclose(f);
+        }
+    }
+};
+
+static uint64_t query_disk_free_bytes(const std::string &path) {
+    std::string dir = path;
+    auto slash = dir.find_last_of('/');
+    if (slash != std::string::npos) dir = (slash == 0) ? "/" : dir.substr(0, slash);
+    struct statvfs vfs{};
+    if (::statvfs(dir.c_str(), &vfs) != 0) return 0;
+    return (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+}
+
+static void tje_append_vec(void *ctx, void *data, int size) {
+    if (size <= 0) return;
+    auto *vec = static_cast<std::vector<uint8_t> *>(ctx);
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    vec->insert(vec->end(), p, p + size);
+}
+
+/* Self-contained dark-mode Cinema Monitor HUD (HTML5 + Canvas Histogram + Focus Peak Hold). */
+static const char kMonitorHtml[] = R"HTML(<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>GPR Cinema Monitor — Pi HQ RAW</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace}
+body{background:#0b0c0e;color:#e6e8ec;display:flex;flex-direction:column;min-height:100vh;user-select:none}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:10px 14px;background:#14161a;border-bottom:1px solid #262a32;gap:8px}
+.badge{padding:4px 9px;border-radius:5px;background:#1e2229;font-size:12px;font-weight:600;letter-spacing:.3px}
+.badge.rec{background:#d92626;color:#fff;animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}
+main{flex:1;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;padding:10px;gap:14px}
+.vf-wrap{position:relative;max-width:820px;width:100%;aspect-ratio:4/3;background:#000;border:1px solid #2a2e37;border-radius:8px;overflow:hidden}
+.vf-wrap img{width:100%;height:100%;object-fit:contain;display:block}
+.guide{position:absolute;inset:12.5% 0;border-top:1px dashed rgba(255,255,255,.28);border-bottom:1px dashed rgba(255,255,255,.28);pointer-events:none}
+.cross{position:absolute;left:50%;top:50%;width:24px;height:24px;transform:translate(-50%,-50%);pointer-events:none}
+.cross:before,.cross:after{content:"";position:absolute;background:rgba(255,255,255,.45)}
+.cross:before{left:11px;top:0;width:2px;height:24px}.cross:after{top:11px;left:0;height:2px;width:24px}
+.panel{width:320px;max-width:100%;background:#14161a;border:1px solid #262a32;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:11px}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+button,select{background:#22262e;color:#e6e8ec;border:1px solid #353b47;border-radius:6px;padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer}
+button.on{background:#1967d2;border-color:#4285f4;color:#fff}
+button.recbtn{width:100%;padding:13px;font-size:15px;background:#b91c1c;border-color:#ef4444;color:#fff;border-radius:8px}
+button.recbtn.active{background:#374151;border-color:#9ca3af}
+.meter{height:10px;background:#22262e;border-radius:5px;overflow:hidden;position:relative}
+.meter-fill{height:100%;background:#10b981;width:0%;transition:width .12s}
+.meter-peak{position:absolute;top:0;bottom:0;width:2px;background:#f59e0b}
+canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px solid #242830}
+.lbl{font-size:11px;color:#9aa1ae;text-transform:uppercase;letter-spacing:.5px}
+.val{font-size:13px;font-weight:700}
+</style></head><body>
+<header>
+  <div style="display:flex;gap:8px;align-items:center">
+    <span id="recBadge" class="badge">STANDBY</span>
+    <span id="resBadge" class="badge">IMX477 RAW</span>
+    <span id="codecBadge" class="badge">AN01</span>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <span id="expBadge" class="badge">1/48s · ISO 100</span>
+    <span id="wbBadge" class="badge">5000K</span>
+    <span id="diskBadge" class="badge">SSD -- GB</span>
+  </div>
+</header>
+<main>
+  <div class="vf-wrap">
+    <img id="vf" src="/stream.mjpg" alt="Live Viewfinder">
+    <div class="guide"></div><div class="cross"></div>
+  </div>
+  <div class="panel">
+    <button id="recBtn" class="recbtn" onclick="toggleRec()">● START RECORDING</button>
+    <div>
+      <div class="row"><span class="lbl">Focus Sharpness (Peak Hold)</span>
+        <span class="val"><span id="fCur">0.0</span> / <span id="fPeak" style="color:#f59e0b">0.0</span></span>
+      </div>
+      <div class="meter" style="margin-top:5px" onclick="peakFocus=0">
+        <div id="fBar" class="meter-fill"></div><div id="fMark" class="meter-peak"></div>
+      </div>
+    </div>
+    <div>
+      <div class="row"><span class="lbl">RGB Parade / Histogram</span><span id="clipName" class="lbl">--</span></div>
+      <canvas id="hist" width="256" height="68" style="margin-top:4px"></canvas>
+    </div>
+    <div class="row">
+      <button id="btnPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAKING</button>
+      <button id="btnZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRAS</button>
+      <button id="btnAwb" onclick="ctrl('awb_lock',state.awb_locked?0:1)">AWB LOCK</button>
+    </div>
+    <div class="row">
+      <span class="lbl">Shutter</span>
+      <select id="selShut" onchange="setExposure()">
+        <option value="0">Auto AE</option>
+        <option value="20833">1/48s (180°)</option>
+        <option value="16667">1/60s</option>
+        <option value="10000">1/100s</option>
+        <option value="4000">1/250s</option>
+        <option value="41350">1/24s (360°)</option>
+      </select>
+      <span class="lbl">Gain</span>
+      <select id="selGain" onchange="setExposure()">
+        <option value="0">Auto</option>
+        <option value="1.0">1x (ISO 100)</option>
+        <option value="2.0">2x (ISO 200)</option>
+        <option value="4.0">4x (ISO 400)</option>
+        <option value="8.0">8x (ISO 800)</option>
+        <option value="16.0">16x (ISO 1600)</option>
+      </select>
+    </div>
+    <div class="row">
+      <span class="lbl">Codec</span>
+      <select id="selCodec" onchange="ctrl('codec',this.value)">
+        <option value="an01">AN01 (Photon-Optimal)</option>
+        <option value="bl01">BL01 (Bit-Exact Lossless)</option>
+        <option value="vc5">VC-5 Q3 (Fast Wavelet)</option>
+      </select>
+    </div>
+    <div class="row"><span class="lbl">Frames / Overruns</span><span id="frmTxt" class="val">0 / 0</span></div>
+  </div>
+</main>
+<script>
+let state={}, peakFocus=0.1;
+async function ctrl(k,v){
+  await fetch(`/control?${k}=${encodeURIComponent(v)}`,{method:'POST'});
+  poll();
+}
+function toggleRec(){ ctrl('action', state.recording ? 'stop' : 'start'); }
+function setExposure(){
+  const s=document.getElementById('selShut').value, g=document.getElementById('selGain').value;
+  fetch(`/control?shutter_us=${s}&gain=${g}`,{method:'POST'}).then(poll);
+}
+function drawHist(s){
+  const c=document.getElementById('hist'), ctx=c.getContext('2d');
+  ctx.clearRect(0,0,c.width,c.height);
+  if(!s.hist_g) return;
+  const mx=Math.max(1,...s.hist_r,...s.hist_g,...s.hist_b);
+  ctx.globalCompositeOperation='screen';
+  [['hist_r','#ef4444'],['hist_g','#22c55e'],['hist_b','#3b82f6']].forEach(([k,col])=>{
+    ctx.fillStyle=col;
+    s[k].forEach((v,i)=>{
+      const h=Math.min(c.height,(v/mx)*c.height);
+      ctx.fillRect(i*8,c.height-h,7,h);
+    });
+  });
+}
+async function poll(){
+  try{
+    const r=await fetch('/status'); state=await r.json();
+    const rb=document.getElementById('recBadge'), btn=document.getElementById('recBtn');
+    if(state.recording){
+      rb.textContent='● REC'; rb.className='badge rec';
+      btn.textContent='■ STOP RECORDING'; btn.className='recbtn active';
+    }else{
+      rb.textContent='STANDBY'; rb.className='badge';
+      btn.textContent='● START RECORDING'; btn.className='recbtn';
+    }
+    document.getElementById('resBadge').textContent=`${state.width}x${state.height} ${state.sample_bits}b @ ${state.fps}fps`;
+    document.getElementById('codecBadge').textContent=state.codec;
+    const sh=state.exposure_us>0?`1/${Math.max(1,Math.round(1e6/state.exposure_us))}s`:'--';
+    document.getElementById('expBadge').textContent=`${sh} · ${state.analogue_gain.toFixed(1)}x (ISO ${Math.round(state.analogue_gain*100)})`;
+    document.getElementById('wbBadge').textContent=`${state.colour_temperature_k}K`;
+    const gb=(state.disk_free_bytes/1073741824).toFixed(1);
+    document.getElementById('diskBadge').textContent=`SSD ${gb} GB (~${state.est_minutes_remaining.toFixed(0)}m)`;
+    document.getElementById('frmTxt').textContent=`${state.recorded_frames} / ${state.overruns}`;
+    document.getElementById('clipName').textContent=state.current_clip||'ready';
+    document.getElementById('btnPeak').className=state.peaking?'on':'';
+    document.getElementById('btnZebra').className=state.zebras?'on':'';
+    document.getElementById('btnAwb').className=state.awb_locked?'on':'';
+    if(!state.recording && document.activeElement!==document.getElementById('selCodec'))
+      document.getElementById('selCodec').value=state.codec.toLowerCase();
+    const f=state.focus_score||0; if(f>peakFocus) peakFocus=f;
+    document.getElementById('fCur').textContent=f.toFixed(1);
+    document.getElementById('fPeak').textContent=peakFocus.toFixed(1);
+    const scale=Math.max(40,peakFocus*1.15);
+    document.getElementById('fBar').style.width=`${Math.min(100,(f/scale)*100)}%`;
+    document.getElementById('fMark').style.left=`${Math.min(99,(peakFocus/scale)*100)}%`;
+    drawHist(state);
+  }catch(e){}
+}
+setInterval(poll,350); poll();
+</script></body></html>)HTML";
+
+struct MonitorState {
+    std::mutex vf_mu;
+    std::condition_variable vf_cv;
+    std::vector<uint8_t> raw_vf;
+    uint32_t vf_width = 640, vf_height = 480, vf_stride = 2560;
+    std::string vf_format;
+    uint64_t vf_seq = 0;
+
+    std::mutex jpeg_mu;
+    std::condition_variable jpeg_cv;
+    std::vector<uint8_t> latest_jpeg;
+    uint64_t jpeg_seq = 0;
+    uint32_t hist_r[32]{}, hist_g[32]{}, hist_b[32]{};
+    float focus_score = 0.0f;
+
+    std::atomic<bool> peaking{true};
+    std::atomic<bool> zebras{false};
+    std::atomic<bool> awb_locked{false};
+    std::atomic<uint32_t> manual_shutter_us{0};
+    std::atomic<int32_t> manual_gain_x100{0};
+    std::atomic<bool> controls_dirty{false};
+
+    std::atomic<bool> want_record{false};
+    std::atomic<bool> is_recording{false};
+    std::atomic<bool> quit{false};
+
+    std::mutex ctrl_mu;
+    std::string codec_str = "AN01";
+    std::string current_clip_name;
+    uint32_t take_index = 0;
+};
+
+static void encode_viewfinder_worker(MonitorState *mon) {
+    uint64_t last_seen = 0;
+    std::vector<uint8_t> local_vf;
+    std::vector<uint8_t> rgb;
+    std::vector<uint8_t> luma;
+    std::vector<uint8_t> jpeg_buf;
+    jpeg_buf.reserve(96 * 1024);
+
+    while (!mon->quit.load()) {
+        uint32_t w = 0, h = 0, stride = 0;
+        std::string fmt;
+        {
+            std::unique_lock<std::mutex> lk(mon->vf_mu);
+            mon->vf_cv.wait_for(lk, std::chrono::milliseconds(100),
+                                [&] { return mon->quit.load() || mon->vf_seq > last_seen; });
+            if (mon->quit.load()) break;
+            if (mon->vf_seq == last_seen || mon->raw_vf.empty()) continue;
+            last_seen = mon->vf_seq;
+            w = mon->vf_width;
+            h = mon->vf_height;
+            stride = mon->vf_stride;
+            fmt = mon->vf_format;
+            local_vf = mon->raw_vf;
+        }
+
+        rgb.resize((size_t)w * h * 3);
+        luma.resize((size_t)w * h);
+        uint32_t hr[32]{}, hg[32]{}, hb[32]{};
+        bool is_rgb888 = (fmt == "RGB888");
+        bool is_bgr888 = (fmt == "BGR888");
+        bool is_bgrx = (fmt == "BGRX8888" || fmt == "BGRA8888");
+
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t *src = local_vf.data() + (size_t)y * stride;
+            uint8_t *dst = rgb.data() + (size_t)y * w * 3;
+            uint8_t *lum = luma.data() + (size_t)y * w;
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t r = 0, g = 0, b = 0;
+                if (is_rgb888) {
+                    r = src[x * 3 + 0]; g = src[x * 3 + 1]; b = src[x * 3 + 2];
+                } else if (is_bgr888) {
+                    b = src[x * 3 + 0]; g = src[x * 3 + 1]; r = src[x * 3 + 2];
+                } else if (is_bgrx) {
+                    r = src[x * 4 + 1]; g = src[x * 4 + 2]; b = src[x * 4 + 3];
+                } else {
+                    /* Default DRM XRGB8888 / ARGB8888 little-endian: [B, G, R, X] */
+                    b = src[x * 4 + 0]; g = src[x * 4 + 1]; r = src[x * 4 + 2];
+                }
+                hr[r >> 3]++; hg[g >> 3]++; hb[b >> 3]++;
+                uint8_t yy = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
+                lum[x] = yy;
+                dst[x * 3 + 0] = r;
+                dst[x * 3 + 1] = g;
+                dst[x * 3 + 2] = b;
+            }
+        }
+
+        /* Compute Sobel focus sharpness in center 50% ROI + optional peaking/zebra overlays. */
+        bool do_peak = mon->peaking.load();
+        bool do_zebra = mon->zebras.load();
+        uint64_t grad_sum = 0, grad_cnt = 0;
+        uint32_t x0 = w / 4, x1 = (w * 3) / 4, y0 = h / 4, y1 = (h * 3) / 4;
+
+        for (uint32_t y = 1; y + 1 < h; ++y) {
+            const uint8_t *lm1 = luma.data() + (size_t)(y - 1) * w;
+            const uint8_t *l0  = luma.data() + (size_t)y * w;
+            const uint8_t *lp1 = luma.data() + (size_t)(y + 1) * w;
+            uint8_t *dst = rgb.data() + (size_t)y * w * 3;
+            for (uint32_t x = 1; x + 1 < w; ++x) {
+                int gx = (int)lm1[x + 1] + 2 * (int)l0[x + 1] + (int)lp1[x + 1]
+                       - (int)lm1[x - 1] - 2 * (int)l0[x - 1] - (int)lp1[x - 1];
+                int gy = (int)lp1[x - 1] + 2 * (int)lp1[x] + (int)lp1[x + 1]
+                       - (int)lm1[x - 1] - 2 * (int)lm1[x] - (int)lm1[x + 1];
+                int mag = std::abs(gx) + std::abs(gy);
+                if (x >= x0 && x < x1 && y >= y0 && y < y1) {
+                    grad_sum += (uint64_t)mag;
+                    grad_cnt++;
+                }
+                if (do_zebra && (dst[x * 3] >= 245 || dst[x * 3 + 1] >= 245 || dst[x * 3 + 2] >= 245)) {
+                    if (((x + y) & 7U) < 4U) {
+                        dst[x * 3 + 0] = 255; dst[x * 3 + 1] = 32; dst[x * 3 + 2] = 32;
+                    }
+                } else if (do_peak && mag >= 88) {
+                    /* High-contrast cyan/green focus peaking */
+                    dst[x * 3 + 0] = 0;
+                    dst[x * 3 + 1] = 255;
+                    dst[x * 3 + 2] = (mag >= 160) ? 255 : 96;
+                }
+            }
+        }
+
+        jpeg_buf.clear();
+        if (tje_encode_with_func(tje_append_vec, &jpeg_buf, 2, (int)w, (int)h, 3, rgb.data())) {
+            std::lock_guard<std::mutex> lk(mon->jpeg_mu);
+            mon->latest_jpeg = jpeg_buf;
+            mon->jpeg_seq++;
+            mon->focus_score = grad_cnt ? (float)((double)grad_sum / (double)grad_cnt) : 0.0f;
+            std::memcpy(mon->hist_r, hr, sizeof(hr));
+            std::memcpy(mon->hist_g, hg, sizeof(hg));
+            std::memcpy(mon->hist_b, hb, sizeof(hb));
+            mon->jpeg_cv.notify_all();
+        }
+    }
+}
+
+static bool send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    while (len > 0) {
+        ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static std::string query_param(const std::string &q, const std::string &key) {
+    std::string pat = key + "=";
+    size_t pos = 0;
+    while ((pos = q.find(pat, pos)) != std::string::npos) {
+        if (pos == 0 || q[pos - 1] == '?' || q[pos - 1] == '&') {
+            size_t v0 = pos + pat.size();
+            size_t v1 = q.find_first_of("& \r\n", v0);
+            return q.substr(v0, (v1 == std::string::npos) ? std::string::npos : (v1 - v0));
+        }
+        pos += pat.size();
+    }
+    return "";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+    std::signal(SIGINT, handle_sigint);
+    std::signal(SIGTERM, handle_sigint);
+
     const char *output_path = nullptr;
+    const char *output_dir = nullptr;
     const char *codec_arg = "an01";
     const char *clip_meta_path = nullptr;
+    const char *audio_device = "";
     uint32_t target_frames = 120;
     uint32_t warmup_frames = 15;
     uint32_t fps = 24;
@@ -232,11 +711,16 @@ int main(int argc, char **argv) {
     uint32_t shutter_us = 0;
     float manual_gain = 0.0f;
     bool prefer_12bit = true;
+    bool live_daemon = false;
+    uint16_t http_port = 0;
+    NoiseCalibrationOverrides noise_ov{};
 
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--output") && i + 1 < argc) output_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--output-dir") && i + 1 < argc) output_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--codec") && i + 1 < argc) codec_arg = argv[++i];
         else if (!std::strcmp(argv[i], "--clip-metadata") && i + 1 < argc) clip_meta_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--audio-device") && i + 1 < argc) audio_device = argv[++i];
         else if (!std::strcmp(argv[i], "--width") && i + 1 < argc) req_width = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--height") && i + 1 < argc) req_height = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) target_frames = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
@@ -246,22 +730,42 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--queue") && i + 1 < argc) queue_depth = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--shutter-us") && i + 1 < argc) shutter_us = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--gain") && i + 1 < argc) manual_gain = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--step-sigma") && i + 1 < argc) noise_ov.step_sigma = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--noise-alpha-1x") && i + 1 < argc) noise_ov.alpha_per_gain = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--noise-read-slope") && i + 1 < argc) noise_ov.read_slope = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--noise-read-int") && i + 1 < argc) noise_ov.read_intercept = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--http-port") && i + 1 < argc) http_port = (uint16_t)std::strtoul(argv[++i], nullptr, 10);
+        else if (!std::strcmp(argv[i], "--live")) live_daemon = true;
         else if (!std::strcmp(argv[i], "--prefer-16bit")) prefer_12bit = false;
         else if (!std::strcmp(argv[i], "--help")) {
-            std::printf("usage: gpr_libcamera_app --output clip.gvid [--codec an01|vc5|bl01] [--width W --height H]\n"
-                        "  [--frames 120] [--warmup-frames 15] [--fps 24] [--quality 3] [--queue 12]\n"
-                        "  [--shutter-us 0] [--gain 0.0] [--prefer-16bit] [--clip-metadata meta.json]\n");
+            std::printf(
+                "usage: gpr_libcamera_app (--output clip.gvid | --live --output-dir /mnt/ssd/takes --http-port 8080)\n"
+                "  [--codec an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
+                "  [--fps 24] [--quality 3] [--queue 12] [--shutter-us 0] [--gain 0.0]\n"
+                "  [--step-sigma 0.50] [--audio-device plughw:1,0] [--prefer-16bit] [--clip-metadata meta.json]\n");
             return 0;
         }
     }
 
-    char codec_fourcc[4] = {'V', 'C', '5', '\0'};
-    if (!std::strcmp(codec_arg, "bl01") || !std::strcmp(codec_arg, "BL01")) std::memcpy(codec_fourcc, "BL01", 4);
-    else if (!std::strcmp(codec_arg, "an01") || !std::strcmp(codec_arg, "AN01")) std::memcpy(codec_fourcc, "AN01", 4);
-    else if (std::strcmp(codec_arg, "vc5") && std::strcmp(codec_arg, "VC5")) {
+    auto parse_codec = [](const std::string &s, char out4[4]) -> bool {
+        if (s == "bl01" || s == "BL01") { std::memcpy(out4, "BL01", 4); return true; }
+        if (s == "an01" || s == "AN01") { std::memcpy(out4, "AN01", 4); return true; }
+        if (s == "vc5"  || s == "VC5")  { std::memcpy(out4, "VC5\0", 4); return true; }
+        return false;
+    };
+
+    char initial_codec[4]{};
+    if (!parse_codec(codec_arg, initial_codec)) {
         std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, or bl01)\n", codec_arg);
         return 1;
     }
+    if (live_daemon && http_port == 0) http_port = 8080;
+    if ((!live_daemon && (!output_path || target_frames == 0)) ||
+        (live_daemon && !output_dir) || fps == 0) {
+        std::fprintf(stderr, "gpr_libcamera_app: provide --output clip.gvid (or --live --output-dir DIR) and --fps > 0\n");
+        return 1;
+    }
+    if (live_daemon) ::mkdir(output_dir, 0755);
 
     auto cm = std::make_unique<libcamera::CameraManager>();
     if (cm->start() != 0) {
@@ -273,20 +777,15 @@ int main(int argc, char **argv) {
         cm->stop();
         return 2;
     }
-    if (!output_path || target_frames == 0 || fps == 0) {
-        std::fprintf(stderr, "gpr_libcamera_app: --output, --frames > 0, and --fps > 0 are required\n");
-        cm->stop();
-        return 1;
-    }
 
     std::shared_ptr<libcamera::Camera> camera = cm->cameras()[0];
     if (camera->acquire() != 0) {
         std::fprintf(stderr, "gpr_libcamera_app: failed to acquire camera %s\n", camera->id().c_str());
+        camera.reset();
         cm->stop();
         return 1;
     }
 
-    /* Request Raw + small Viewfinder so PiSP IPA runs live AE/AGC and AWB stats. */
     auto config = camera->generateConfiguration({
         libcamera::StreamRole::Raw,
         libcamera::StreamRole::Viewfinder
@@ -294,6 +793,7 @@ int main(int argc, char **argv) {
     if (!config || config->empty()) {
         std::fprintf(stderr, "gpr_libcamera_app: camera does not expose Raw+Viewfinder stream roles\n");
         camera->release();
+        camera.reset();
         cm->stop();
         return 1;
     }
@@ -309,7 +809,6 @@ int main(int argc, char **argv) {
         stream_cfg.size.height = req_height;
     }
 
-    /* Detect native max sensor bit depth from advertised raw stream formats before validate(). */
     uint32_t native_sensor_bits = 0;
     for (const auto &pf : stream_cfg.formats().pixelformats()) {
         const std::string s = pf.toString();
@@ -320,7 +819,6 @@ int main(int argc, char **argv) {
     }
     if (native_sensor_bits == 0) native_sensor_bits = 12;
 
-    /* Negotiate an uncompressed Bayer format (Pi 5 RP1 defaults to PISP_COMP1 on CSI2P). */
     RawFormatMap mapped{};
     bool found_fmt = false;
     auto try_pick = [&](bool want_12) {
@@ -333,7 +831,6 @@ int main(int argc, char **argv) {
                 stream_cfg.size.height = req_height;
             }
             config->validate();
-            /* Accept even if validate() adjusted CFA order for sensor H/V flip (e.g. SRGGB16 -> SBGGR16). */
             if (map_pixel_format(stream_cfg.pixelFormat, &mapped)) {
                 found_fmt = true;
                 return;
@@ -343,17 +840,8 @@ int main(int argc, char **argv) {
     try_pick(prefer_12bit);
     if (!found_fmt) try_pick(!prefer_12bit);
 
-    if (!found_fmt) {
-        std::fprintf(stderr, "gpr_libcamera_app: could not negotiate uncompressed Bayer format (got %s)\n",
-                     stream_cfg.pixelFormat.toString().c_str());
-        config.reset();
-        camera->release();
-        camera.reset();
-        cm->stop();
-        return 1;
-    }
-    if (camera->configure(config.get()) != 0) {
-        std::fprintf(stderr, "gpr_libcamera_app: camera->configure() failed\n");
+    if (!found_fmt || camera->configure(config.get()) != 0) {
+        std::fprintf(stderr, "gpr_libcamera_app: failed to configure uncompressed Bayer stream\n");
         config.reset();
         camera->release();
         camera.reset();
@@ -369,24 +857,7 @@ int main(int argc, char **argv) {
     const std::string camera_id_str = camera->id();
     const std::string negotiated_pf_str = stream_cfg.pixelFormat.toString();
 
-    FileSink sink;
-    sink.fd = ::open(output_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (sink.fd < 0) {
-        std::fprintf(stderr, "gpr_libcamera_app: failed to create %s exclusively\n", output_path);
-        config.reset();
-        camera->release();
-        camera.reset();
-        cm->stop();
-        return 1;
-    }
-
-    std::string clip_meta = std::string("{\"camera_id\":\"") + camera_id_str +
-                            "\",\"pixel_format\":\"" + negotiated_pf_str +
-                            "\",\"native_sensor_bits\":" + std::to_string(native_sensor_bits) +
-                            ",\"sample_bits\":" + std::to_string(output_sample_bits) +
-                            ",\"width\":" + std::to_string(raw_width) +
-                            ",\"height\":" + std::to_string(raw_height) +
-                            ",\"adapter\":\"gpr_libcamera_app\"}";
+    std::string user_clip_meta;
     if (clip_meta_path) {
         FILE *mf = std::fopen(clip_meta_path, "rb");
         if (mf) {
@@ -394,40 +865,11 @@ int main(int argc, char **argv) {
             long sz = std::ftell(mf);
             std::fseek(mf, 0, SEEK_SET);
             if (sz > 0 && sz <= GPR_GVID_METADATA_LIMIT) {
-                clip_meta.resize((size_t)sz);
-                if (std::fread(&clip_meta[0], 1, (size_t)sz, mf) != (size_t)sz) clip_meta.clear();
+                user_clip_meta.resize((size_t)sz);
+                if (std::fread(&user_clip_meta[0], 1, (size_t)sz, mf) != (size_t)sz) user_clip_meta.clear();
             }
             std::fclose(mf);
         }
-    }
-
-    gpr_capture_config cap_cfg{};
-    cap_cfg.video.width = raw_width;
-    cap_cfg.video.height = raw_height;
-    cap_cfg.video.fps_num = fps;
-    cap_cfg.video.fps_den = 1;
-    cap_cfg.video.quality = quality;
-    cap_cfg.video.sample_bits = output_sample_bits;
-    std::memcpy(cap_cfg.video.cfa, mapped.cfa, 4);
-    cap_cfg.stride_bytes = (mapped.packed_csi2p || shift_16_to_12) ? (raw_width * 2U) : raw_stride;
-    cap_cfg.max_inflight = queue_depth;
-    cap_cfg.workspace_bytes = 256ULL * 1024 * 1024;
-    cap_cfg.metadata = clip_meta.data();
-    cap_cfg.metadata_size = clip_meta.size();
-
-    gpr_capture_callbacks cb{};
-    cb.user = &sink;
-    cb.write = FileSink::write_cb;
-
-    gpr_capture *cap = nullptr;
-    if (gpr_capture_create_with_codec(&cap_cfg, codec_fourcc, &cb, &cap) != GPR_CAPTURE_OK || !cap) {
-        std::fprintf(stderr, "gpr_libcamera_app: gpr_capture_create_with_codec failed\n");
-        ::close(sink.fd);
-        config.reset();
-        camera->release();
-        camera.reset();
-        cm->stop();
-        return 1;
     }
 
     auto allocator = std::make_unique<libcamera::FrameBufferAllocator>(camera);
@@ -435,8 +877,6 @@ int main(int argc, char **argv) {
     libcamera::Stream *vf_stream = (config->size() > 1) ? config->at(1).stream() : nullptr;
     if (allocator->allocate(raw_stream) < 0 || (vf_stream && allocator->allocate(vf_stream) < 0)) {
         std::fprintf(stderr, "gpr_libcamera_app: FrameBufferAllocator failed\n");
-        gpr_capture_destroy(cap);
-        ::close(sink.fd);
         allocator.reset();
         config.reset();
         camera->release();
@@ -445,20 +885,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const uint32_t vf_width = vf_stream ? config->at(1).size.width : 0;
+    const uint32_t vf_height = vf_stream ? config->at(1).size.height : 0;
+    const uint32_t vf_stride = vf_stream ? config->at(1).stride : 0;
+    const std::string vf_pf_str = vf_stream ? config->at(1).pixelFormat.toString() : "";
+
     const auto &raw_bufs = allocator->buffers(raw_stream);
     size_t n_reqs = raw_bufs.size();
-    if (vf_stream) {
-        size_t vf_n = allocator->buffers(vf_stream).size();
-        if (vf_n < n_reqs) n_reqs = vf_n;
-    }
+    if (vf_stream) n_reqs = std::min(n_reqs, allocator->buffers(vf_stream).size());
     std::vector<std::unique_ptr<libcamera::Request>> requests;
     for (size_t i = 0; i < n_reqs; ++i) {
         auto req = camera->createRequest();
         if (!req || req->addBuffer(raw_stream, raw_bufs[i].get()) < 0 ||
             (vf_stream && req->addBuffer(vf_stream, allocator->buffers(vf_stream)[i].get()) < 0)) {
             std::fprintf(stderr, "gpr_libcamera_app: failed creating request\n");
-            gpr_capture_destroy(cap);
-            ::close(sink.fd);
             requests.clear();
             allocator.reset();
             config.reset();
@@ -470,94 +910,481 @@ int main(int argc, char **argv) {
         requests.push_back(std::move(req));
     }
 
+    MonitorState mon;
+    mon.codec_str = (initial_codec[0] == 'V') ? "VC5" : std::string(initial_codec, 4);
+    mon.manual_shutter_us.store(shutter_us);
+    mon.manual_gain_x100.store((int32_t)std::lround(manual_gain * 100.0f));
+
+    /* Active take state (protected by take_mu). */
+    std::mutex take_mu;
+    FileSink sink;
+    gpr_capture *cap = nullptr;
+    AudioRecorder audio_rec;
+    char active_codec[4]{};
+    std::memcpy(active_codec, initial_codec, 4);
+    std::string active_clip_path;
+    uint64_t take_accepted = 0;
+    uint64_t take_overruns = 0;
+    uint64_t take_first_ts_ns = 0;
+    gpr_capture_stats last_stats{};
+    int last_finish_rc = 0;
+
+    auto open_take = [&](const std::string &path, const char codec4[4]) -> bool {
+        FileSink new_sink;
+        new_sink.fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (new_sink.fd < 0) {
+            std::fprintf(stderr, "gpr_libcamera_app: failed to create %s\n", path.c_str());
+            return false;
+        }
+        std::string cmeta = user_clip_meta;
+        if (cmeta.empty()) {
+            cmeta = std::string("{\"camera_id\":\"") + camera_id_str +
+                    "\",\"pixel_format\":\"" + negotiated_pf_str +
+                    "\",\"native_sensor_bits\":" + std::to_string(native_sensor_bits) +
+                    ",\"sample_bits\":" + std::to_string(output_sample_bits) +
+                    ",\"width\":" + std::to_string(raw_width) +
+                    ",\"height\":" + std::to_string(raw_height) +
+                    ",\"adapter\":\"gpr_libcamera_app\"}";
+        }
+        gpr_capture_config cap_cfg{};
+        cap_cfg.video.width = raw_width;
+        cap_cfg.video.height = raw_height;
+        cap_cfg.video.fps_num = fps;
+        cap_cfg.video.fps_den = 1;
+        cap_cfg.video.quality = quality;
+        cap_cfg.video.sample_bits = output_sample_bits;
+        std::memcpy(cap_cfg.video.cfa, mapped.cfa, 4);
+        cap_cfg.stride_bytes = (mapped.packed_csi2p || shift_16_to_12) ? (raw_width * 2U) : raw_stride;
+        cap_cfg.max_inflight = queue_depth;
+        cap_cfg.workspace_bytes = 256ULL * 1024 * 1024;
+        cap_cfg.metadata = cmeta.data();
+        cap_cfg.metadata_size = cmeta.size();
+
+        sink = new_sink;
+        gpr_capture_callbacks cb{};
+        cb.user = &sink;
+        cb.write = FileSink::write_cb;
+        if (gpr_capture_create_with_codec(&cap_cfg, codec4, &cb, &cap) != GPR_CAPTURE_OK || !cap) {
+            ::close(sink.fd);
+            sink.fd = -1;
+            cap = nullptr;
+            return false;
+        }
+        std::memcpy(active_codec, codec4, 4);
+        active_clip_path = path;
+        take_accepted = 0;
+        take_overruns = 0;
+        take_first_ts_ns = 0;
+        if (audio_device && audio_device[0]) audio_rec.start(path, audio_device);
+        mon.is_recording.store(true);
+        return true;
+    };
+
+    auto close_take = [&]() {
+        if (!cap) return;
+        mon.is_recording.store(false);
+        last_finish_rc = gpr_capture_finish(cap);
+        gpr_capture_get_stats(cap, &last_stats);
+        gpr_capture_destroy(cap);
+        cap = nullptr;
+        if (sink.fd >= 0) {
+            ::fsync(sink.fd);
+            ::close(sink.fd);
+            sink.fd = -1;
+        }
+        audio_rec.stop(take_first_ts_ns, last_stats.written);
+    };
+
+    if (!live_daemon) {
+        std::lock_guard<std::mutex> lk(take_mu);
+        if (!open_take(output_path, initial_codec)) {
+            requests.clear();
+            allocator.reset();
+            config.reset();
+            camera->release();
+            camera.reset();
+            cm->stop();
+            return 1;
+        }
+        mon.want_record.store(true);
+        mon.current_clip_name = output_path;
+    }
+
     std::mutex done_mu;
     std::condition_variable done_cv;
     std::atomic<uint32_t> seen_frames{0};
-    std::atomic<uint64_t> accepted{0};
-    std::atomic<uint64_t> overruns{0};
     std::atomic<bool> stopping{false};
-    int64_t last_exposure_us = 0;
-    int32_t last_colour_temp_k = 0;
-    float last_gain = 1.0f, last_cg_r = 2.0f, last_cg_b = 1.8f;
+    std::atomic<int64_t> atomic_exposure_us{0};
+    std::atomic<int32_t> atomic_colour_temp_k{5000};
+    std::atomic<float> atomic_gain{1.0f};
+    std::atomic<float> atomic_cg_r{2.0f};
+    std::atomic<float> atomic_cg_b{1.8f};
+    gpr_anscombe_params last_anscombe{};
 
     std::vector<uint16_t> unpack_buf;
     if (mapped.packed_csi2p || shift_16_to_12) {
         unpack_buf.resize((size_t)raw_width * raw_height);
     }
 
-    camera->requestCompleted.connect(camera.get(), [&](libcamera::Request *request) {
-        if (request->status() == libcamera::Request::RequestCancelled || stopping.load()) return;
+    /* Optional HTTP viewfinder server + JPEG worker threads. */
+    std::thread vf_worker;
+    std::thread http_server;
+    int listen_fd = -1;
+    if (http_port > 0) {
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd >= 0) {
+            int opt = 1;
+            ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = INADDR_ANY;
+            addr.sin_port = htons(http_port);
+            if (::bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 16) == 0) {
+                std::fprintf(stderr, "gpr_libcamera_app: live cinema monitor listening on http://0.0.0.0:%u/\n",
+                             (unsigned)http_port);
+                vf_worker = std::thread(encode_viewfinder_worker, &mon);
+                http_server = std::thread([&]() {
+                    while (!mon.quit.load()) {
+                        int cfd = ::accept(listen_fd, nullptr, nullptr);
+                        if (cfd < 0) {
+                            if (mon.quit.load()) break;
+                            continue;
+                        }
+                        std::thread([&, cfd]() {
+                            char req_buf[2048]{};
+                            ssize_t nr = ::recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
+                            if (nr <= 0) { ::close(cfd); return; }
+                            std::string req_str(req_buf, (size_t)nr);
+                            auto sp1 = req_str.find(' ');
+                            auto sp2 = (sp1 == std::string::npos) ? std::string::npos : req_str.find(' ', sp1 + 1);
+                            std::string uri = (sp1 != std::string::npos && sp2 != std::string::npos)
+                                              ? req_str.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
 
-        uint32_t seq_idx = seen_frames.fetch_add(1);
-        if (auto exp = request->metadata().get(libcamera::controls::ExposureTime)) last_exposure_us = *exp;
-        if (auto ag = request->metadata().get(libcamera::controls::AnalogueGain)) last_gain = *ag;
-        if (auto ct = request->metadata().get(libcamera::controls::ColourTemperature)) last_colour_temp_k = (int32_t)*ct;
-        if (auto cg = request->metadata().get(libcamera::controls::ColourGains)) {
-            if (cg->size() >= 2) { last_cg_r = (*cg)[0]; last_cg_b = (*cg)[1]; }
-        }
-        uint32_t black_16 = 4096U; /* IMX477 native black level = 256 in 12-bit = 4096 in 16-bit */
-        if (auto sbl = request->metadata().get(libcamera::controls::SensorBlackLevels)) {
-            if (!sbl->empty() && (*sbl)[0] > 0) black_16 = (uint32_t)(*sbl)[0];
-        }
-        uint32_t black_adu = (output_sample_bits == 16) ? black_16 : (black_16 >> (16 - output_sample_bits));
+                            if (uri == "/" || uri.rfind("/index.html", 0) == 0) {
+                                char hdr[256];
+                                size_t blen = sizeof(kMonitorHtml) - 1;
+                                int hlen = std::snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                                    "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", blen);
+                                send_all(cfd, hdr, (size_t)hlen);
+                                send_all(cfd, kMonitorHtml, blen);
+                            } else if (uri.rfind("/frame.jpg", 0) == 0) {
+                                std::vector<uint8_t> jpg;
+                                {
+                                    std::lock_guard<std::mutex> lk(mon.jpeg_mu);
+                                    jpg = mon.latest_jpeg;
+                                }
+                                char hdr[256];
+                                int hlen = std::snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n"
+                                    "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", jpg.size());
+                                send_all(cfd, hdr, (size_t)hlen);
+                                if (!jpg.empty()) send_all(cfd, jpg.data(), jpg.size());
+                            } else if (uri.rfind("/stream.mjpg", 0) == 0) {
+                                const char *mhdr =
+                                    "HTTP/1.1 200 OK\r\n"
+                                    "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+                                    "Pragma: no-cache\r\nConnection: close\r\n"
+                                    "Content-Type: multipart/x-mixed-replace; boundary=gprframe\r\n\r\n";
+                                if (send_all(cfd, mhdr, std::strlen(mhdr))) {
+                                    uint64_t sent_seq = 0;
+                                    while (!mon.quit.load()) {
+                                        std::vector<uint8_t> jpg;
+                                        {
+                                            std::unique_lock<std::mutex> lk(mon.jpeg_mu);
+                                            mon.jpeg_cv.wait_for(lk, std::chrono::milliseconds(250),
+                                                [&] { return mon.quit.load() || mon.jpeg_seq > sent_seq; });
+                                            if (mon.quit.load()) break;
+                                            if (mon.jpeg_seq == sent_seq || mon.latest_jpeg.empty()) continue;
+                                            sent_seq = mon.jpeg_seq;
+                                            jpg = mon.latest_jpeg;
+                                        }
+                                        char phdr[160];
+                                        int plen = std::snprintf(phdr, sizeof(phdr),
+                                            "--gprframe\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",
+                                            jpg.size());
+                                        if (!send_all(cfd, phdr, (size_t)plen) ||
+                                            !send_all(cfd, jpg.data(), jpg.size()) ||
+                                            !send_all(cfd, "\r\n", 2)) break;
+                                    }
+                                }
+                            } else if (uri.rfind("/control", 0) == 0) {
+                                std::string act = query_param(uri, "action");
+                                std::string pk = query_param(uri, "peaking");
+                                std::string zb = query_param(uri, "zebras");
+                                std::string aw = query_param(uri, "awb_lock");
+                                std::string sh = query_param(uri, "shutter_us");
+                                std::string gn = query_param(uri, "gain");
+                                std::string cd = query_param(uri, "codec");
+                                std::string qt = query_param(uri, "quit");
 
-        if (seq_idx >= warmup_frames && accepted.load() < target_frames) {
-            const auto &buffers = request->buffers();
-            auto it = buffers.find(raw_stream);
-            if (it != buffers.end()) {
-                const libcamera::FrameBuffer *fb = it->second;
-                const auto &plane = fb->planes()[0];
-                size_t map_len = plane.offset + plane.length;
-                void *addr = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, plane.fd.get(), 0);
-                if (addr != MAP_FAILED) {
-                    const uint8_t *base = static_cast<const uint8_t *>(addr) + plane.offset;
-                    uint64_t ts_ns = fb->metadata().timestamp;
-                    if (auto st = request->metadata().get(libcamera::controls::SensorTimestamp)) {
-                        ts_ns = (uint64_t)*st;
+                                if (!pk.empty()) mon.peaking.store(pk != "0");
+                                if (!zb.empty()) mon.zebras.store(zb != "0");
+                                if (!aw.empty()) { mon.awb_locked.store(aw != "0"); mon.controls_dirty.store(true); }
+                                if (!sh.empty()) { mon.manual_shutter_us.store((uint32_t)std::strtoul(sh.c_str(), nullptr, 10)); mon.controls_dirty.store(true); }
+                                if (!gn.empty()) { mon.manual_gain_x100.store((int32_t)std::lround(std::strtof(gn.c_str(), nullptr) * 100.0f)); mon.controls_dirty.store(true); }
+                                if (!cd.empty() && !mon.is_recording.load()) {
+                                    char tmp4[4]{};
+                                    if (parse_codec(cd, tmp4)) {
+                                        std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                        mon.codec_str = (tmp4[0] == 'V') ? "VC5" : std::string(tmp4, 4);
+                                    }
+                                }
+                                if (live_daemon && act == "start" && !mon.is_recording.load()) {
+                                    std::string cstr;
+                                    uint32_t tidx = 0;
+                                    {
+                                        std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                        cstr = mon.codec_str;
+                                        tidx = ++mon.take_index;
+                                    }
+                                    char c4[4]{};
+                                    parse_codec(cstr, c4);
+                                    char fname[256];
+                                    std::string low = cstr;
+                                    for (char &ch : low) ch = (char)std::tolower((unsigned char)ch);
+                                    std::snprintf(fname, sizeof(fname), "take_%03u_%ux%u_%ufps_%s.gvid",
+                                                  tidx, raw_width, raw_height, fps, low.c_str());
+                                    std::string full = std::string(output_dir) + "/" + fname;
+                                    {
+                                        std::lock_guard<std::mutex> tlk(take_mu);
+                                        if (open_take(full, c4)) {
+                                            std::lock_guard<std::mutex> clk(mon.ctrl_mu);
+                                            mon.current_clip_name = fname;
+                                            mon.want_record.store(true);
+                                        }
+                                    }
+                                } else if (live_daemon && act == "stop" && mon.is_recording.load()) {
+                                    mon.want_record.store(false);
+                                    std::lock_guard<std::mutex> tlk(take_mu);
+                                    close_take();
+                                }
+                                if (qt == "1") {
+                                    g_sigint.store(true);
+                                    stopping.store(true);
+                                    done_cv.notify_all();
+                                }
+                                const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+                                send_all(cfd, ok, std::strlen(ok));
+                            } else if (uri.rfind("/status", 0) == 0) {
+                                std::string cstr, cname;
+                                {
+                                    std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                    cstr = mon.codec_str;
+                                    cname = mon.current_clip_name;
+                                }
+                                uint64_t rec_f = 0, ovr_f = 0;
+                                {
+                                    std::lock_guard<std::mutex> tlk(take_mu);
+                                    rec_f = take_accepted;
+                                    ovr_f = take_overruns;
+                                }
+                                float focus_val = 0.0f;
+                                uint32_t hr[32]{}, hg[32]{}, hb[32]{};
+                                {
+                                    std::lock_guard<std::mutex> jlk(mon.jpeg_mu);
+                                    focus_val = mon.focus_score;
+                                    std::memcpy(hr, mon.hist_r, sizeof(hr));
+                                    std::memcpy(hg, mon.hist_g, sizeof(hg));
+                                    std::memcpy(hb, mon.hist_b, sizeof(hb));
+                                }
+                                std::string probe_dir = live_daemon ? std::string(output_dir) : std::string(output_path);
+                                uint64_t free_b = query_disk_free_bytes(probe_dir);
+                                double bps_est = (cstr == "VC5") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50);
+                                double bytes_per_sec = ((double)raw_width * raw_height * bps_est / 8.0) * fps;
+                                double est_min = (bytes_per_sec > 1.0) ? ((double)free_b / bytes_per_sec / 60.0) : 0.0;
+
+                                auto arr32 = [](const uint32_t a[32]) {
+                                    std::string s = "[";
+                                    for (int i = 0; i < 32; ++i) {
+                                        if (i) s += ",";
+                                        s += std::to_string(a[i]);
+                                    }
+                                    s += "]";
+                                    return s;
+                                };
+                                char body[2048];
+                                int blen = std::snprintf(body, sizeof(body),
+                                    "{\"recording\":%s,\"codec\":\"%s\",\"current_clip\":\"%s\","
+                                    "\"width\":%u,\"height\":%u,\"sample_bits\":%u,\"fps\":%u,"
+                                    "\"recorded_frames\":%llu,\"overruns\":%llu,"
+                                    "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
+                                    "\"focus_score\":%.2f,\"peaking\":%s,\"zebras\":%s,\"awb_locked\":%s,"
+                                    "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
+                                    mon.is_recording.load() ? "true" : "false",
+                                    cstr.c_str(), cname.c_str(),
+                                    raw_width, raw_height, output_sample_bits, fps,
+                                    (unsigned long long)rec_f, (unsigned long long)ovr_f,
+                                    (long long)atomic_exposure_us.load(), (double)atomic_gain.load(),
+                                    (int)atomic_colour_temp_k.load(), (double)focus_val,
+                                    mon.peaking.load() ? "true" : "false",
+                                    mon.zebras.load() ? "true" : "false",
+                                    mon.awb_locked.load() ? "true" : "false",
+                                    (unsigned long long)free_b, est_min);
+                                std::string full_json = std::string(body, (size_t)blen) +
+                                    "\"hist_r\":" + arr32(hr) + ",\"hist_g\":" + arr32(hg) +
+                                    ",\"hist_b\":" + arr32(hb) + "}";
+                                char hdr[256];
+                                int hlen = std::snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                    "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", full_json.size());
+                                send_all(cfd, hdr, (size_t)hlen);
+                                send_all(cfd, full_json.data(), full_json.size());
+                            } else {
+                                const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                                send_all(cfd, nf, std::strlen(nf));
+                            }
+                            ::close(cfd);
+                        }).detach();
                     }
-                    std::string dng_meta = build_dng_raw_metadata(
-                        raw_width, raw_height, output_sample_bits,
-                        mapped.cfa, black_adu, last_cg_r, last_cg_b);
-                    char hdr_json[320];
-                    std::snprintf(hdr_json, sizeof(hdr_json),
-                        "{\"sensor_sequence\":%u,\"sensor_timestamp_ns\":%llu,\"exposure_us\":%lld,"
-                        "\"analogue_gain\":%.4f,\"colour_temperature_k\":%d,\"raw_metadata\":",
-                        fb->metadata().sequence, (unsigned long long)ts_ns,
-                        (long long)last_exposure_us, (double)last_gain, (int)last_colour_temp_k);
-                    std::string fmeta = std::string(hdr_json) + dng_meta + "}";
-
-                    gpr_capture_frame frame{};
-                    frame.index = accepted.load();
-                    frame.timestamp_ns = ts_ns;
-                    frame.metadata = fmeta.data();
-                    frame.metadata_size = fmeta.size();
-                    if (mapped.packed_csi2p) {
-                        unpack_csi2p_12(base, raw_stride, unpack_buf.data(), raw_width, raw_height);
-                        frame.data = unpack_buf.data();
-                        frame.size_bytes = unpack_buf.size() * sizeof(uint16_t);
-                    } else if (shift_16_to_12) {
-                        downshift_16_to_12(base, raw_stride, unpack_buf.data(), raw_width, raw_height);
-                        frame.data = unpack_buf.data();
-                        frame.size_bytes = unpack_buf.size() * sizeof(uint16_t);
-                    } else {
-                        frame.data = base;
-                        frame.size_bytes = plane.length;
-                    }
-                    int sub_rc = gpr_capture_submit(cap, &frame, 0);
-                    if (sub_rc == GPR_CAPTURE_OK) accepted.fetch_add(1);
-                    else if (sub_rc == GPR_CAPTURE_BUSY) overruns.fetch_add(1);
-                    ::munmap(addr, map_len);
-                }
+                });
+            } else {
+                std::fprintf(stderr, "gpr_libcamera_app: warning: could not bind HTTP port %u\n", (unsigned)http_port);
+                ::close(listen_fd);
+                listen_fd = -1;
             }
         }
+    }
 
-        if (accepted.load() >= target_frames) {
+    camera->requestCompleted.connect(camera.get(), [&](libcamera::Request *request) {
+        if (request->status() == libcamera::Request::RequestCancelled || stopping.load()) return;
+        if (g_sigint.load()) {
             stopping.store(true);
             std::lock_guard<std::mutex> lk(done_mu);
             done_cv.notify_all();
             return;
         }
+
+        uint32_t seq_idx = seen_frames.fetch_add(1);
+        int64_t exp_us = atomic_exposure_us.load();
+        float ag_val = atomic_gain.load();
+        int32_t ct_k = atomic_colour_temp_k.load();
+        float cgr = atomic_cg_r.load(), cgb = atomic_cg_b.load();
+
+        if (auto exp = request->metadata().get(libcamera::controls::ExposureTime)) { exp_us = *exp; atomic_exposure_us.store(exp_us); }
+        if (auto ag = request->metadata().get(libcamera::controls::AnalogueGain)) { ag_val = *ag; atomic_gain.store(ag_val); }
+        if (auto ct = request->metadata().get(libcamera::controls::ColourTemperature)) { ct_k = (int32_t)*ct; atomic_colour_temp_k.store(ct_k); }
+        if (auto cg = request->metadata().get(libcamera::controls::ColourGains)) {
+            if (cg->size() >= 2) { cgr = (*cg)[0]; cgb = (*cg)[1]; atomic_cg_r.store(cgr); atomic_cg_b.store(cgb); }
+        }
+        uint32_t black_16 = 4096U;
+        if (auto sbl = request->metadata().get(libcamera::controls::SensorBlackLevels)) {
+            if (!sbl->empty() && (*sbl)[0] > 0) black_16 = (uint32_t)(*sbl)[0];
+        }
+        uint32_t black_adu = (output_sample_bits == 16) ? black_16 : (black_16 >> (16 - output_sample_bits));
+
+        /* Push every 3rd viewfinder frame (~8 fps) to the non-blocking JPEG monitor worker. */
+        if (listen_fd >= 0 && vf_stream && (seq_idx % 3U == 0U)) {
+            auto vit = request->buffers().find(vf_stream);
+            if (vit != request->buffers().end()) {
+                const auto &vp = vit->second->planes()[0];
+                size_t vlen = vp.offset + vp.length;
+                void *vaddr = ::mmap(nullptr, vlen, PROT_READ, MAP_SHARED, vp.fd.get(), 0);
+                if (vaddr != MAP_FAILED) {
+                    const uint8_t *vbase = static_cast<const uint8_t *>(vaddr) + vp.offset;
+                    size_t copy_bytes = std::min((size_t)vp.length, (size_t)vf_stride * vf_height);
+                    {
+                        std::unique_lock<std::mutex> vlk(mon.vf_mu, std::try_to_lock);
+                        if (vlk.owns_lock()) {
+                            mon.vf_width = vf_width;
+                            mon.vf_height = vf_height;
+                            mon.vf_stride = vf_stride;
+                            mon.vf_format = vf_pf_str;
+                            mon.raw_vf.assign(vbase, vbase + copy_bytes);
+                            mon.vf_seq++;
+                            mon.vf_cv.notify_one();
+                        }
+                    }
+                    ::munmap(vaddr, vlen);
+                }
+            }
+        }
+
+        /* Submit RAW frame if warmed up and recording is active. */
+        if (seq_idx >= warmup_frames && mon.want_record.load()) {
+            std::lock_guard<std::mutex> tlk(take_mu);
+            if (cap && (live_daemon || take_accepted < target_frames)) {
+                auto it = request->buffers().find(raw_stream);
+                if (it != request->buffers().end()) {
+                    const libcamera::FrameBuffer *fb = it->second;
+                    const auto &plane = fb->planes()[0];
+                    size_t map_len = plane.offset + plane.length;
+                    void *addr = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, plane.fd.get(), 0);
+                    if (addr != MAP_FAILED) {
+                        const uint8_t *base = static_cast<const uint8_t *>(addr) + plane.offset;
+                        uint64_t ts_ns = fb->metadata().timestamp;
+                        if (auto st = request->metadata().get(libcamera::controls::SensorTimestamp)) {
+                            ts_ns = (uint64_t)*st;
+                        }
+                        gpr_anscombe_params ap = compute_sensor_anscombe(
+                            camera_id_str, raw_width, output_sample_bits, black_adu, ag_val, noise_ov);
+                        last_anscombe = ap;
+
+                        std::string dng_meta = build_dng_raw_metadata(
+                            raw_width, raw_height, output_sample_bits, mapped.cfa, ap, cgr, cgb);
+                        char hdr_json[440];
+                        std::snprintf(hdr_json, sizeof(hdr_json),
+                            "{\"sensor_sequence\":%u,\"sensor_timestamp_ns\":%llu,\"exposure_us\":%lld,"
+                            "\"analogue_gain\":%.4f,\"colour_temperature_k\":%d,"
+                            "\"noise_alpha_adu\":%.5f,\"noise_read_sigma_adu\":%.5f,\"raw_metadata\":",
+                            fb->metadata().sequence, (unsigned long long)ts_ns,
+                            (long long)exp_us, (double)ag_val, (int)ct_k,
+                            (double)ap.gain_alpha, (double)ap.read_sigma);
+                        std::string fmeta = std::string(hdr_json) + dng_meta + "}";
+
+                        gpr_capture_frame frame{};
+                        frame.index = take_accepted;
+                        frame.timestamp_ns = ts_ns;
+                        frame.metadata = fmeta.data();
+                        frame.metadata_size = fmeta.size();
+                        if (mapped.packed_csi2p) {
+                            unpack_csi2p_12(base, raw_stride, unpack_buf.data(), raw_width, raw_height);
+                            frame.data = unpack_buf.data();
+                            frame.size_bytes = unpack_buf.size() * sizeof(uint16_t);
+                        } else if (shift_16_to_12) {
+                            downshift_16_to_12(base, raw_stride, unpack_buf.data(), raw_width, raw_height);
+                            frame.data = unpack_buf.data();
+                            frame.size_bytes = unpack_buf.size() * sizeof(uint16_t);
+                        } else {
+                            frame.data = base;
+                            frame.size_bytes = plane.length;
+                        }
+                        int sub_rc = gpr_capture_submit_anscombe(cap, &frame, &ap, 0);
+                        if (sub_rc == GPR_CAPTURE_OK) {
+                            if (take_accepted == 0) take_first_ts_ns = ts_ns;
+                            take_accepted++;
+                        } else if (sub_rc == GPR_CAPTURE_BUSY) {
+                            take_overruns++;
+                        }
+                        ::munmap(addr, map_len);
+                    }
+                }
+            }
+            if (!live_daemon && take_accepted >= target_frames) {
+                stopping.store(true);
+                std::lock_guard<std::mutex> dlk(done_mu);
+                done_cv.notify_all();
+                return;
+            }
+        }
+
         request->reuse(libcamera::Request::ReuseBuffers);
+        if (mon.controls_dirty.exchange(false)) {
+            int64_t f_us = (int64_t)(1000000ULL / fps);
+            request->controls().set(libcamera::controls::FrameDurationLimits,
+                                    libcamera::Span<const int64_t, 2>({ f_us, f_us }));
+            uint32_t sh_u = mon.manual_shutter_us.load();
+            int32_t gn_x100 = mon.manual_gain_x100.load();
+            if (sh_u == 0 && gn_x100 == 0) {
+                request->controls().set(libcamera::controls::AeEnable, true);
+            } else {
+                request->controls().set(libcamera::controls::AeEnable, false);
+                if (sh_u > 0) request->controls().set(libcamera::controls::ExposureTime, (int32_t)sh_u);
+                if (gn_x100 > 0) request->controls().set(libcamera::controls::AnalogueGain, (float)gn_x100 / 100.0f);
+            }
+            request->controls().set(libcamera::controls::AwbEnable, !mon.awb_locked.load());
+        }
         camera->queueRequest(request);
     });
 
@@ -578,8 +1405,16 @@ int main(int argc, char **argv) {
     if (camera->start(&start_controls) != 0) {
         std::fprintf(stderr, "gpr_libcamera_app: camera->start() failed\n");
         camera->requestCompleted.disconnect(camera.get());
-        gpr_capture_destroy(cap);
-        ::close(sink.fd);
+        {
+            std::lock_guard<std::mutex> tlk(take_mu);
+            close_take();
+        }
+        mon.quit.store(true);
+        if (listen_fd >= 0) { ::shutdown(listen_fd, SHUT_RDWR); ::close(listen_fd); }
+        mon.vf_cv.notify_all();
+        mon.jpeg_cv.notify_all();
+        if (vf_worker.joinable()) vf_worker.join();
+        if (http_server.joinable()) http_server.join();
         requests.clear();
         allocator.reset();
         config.reset();
@@ -588,24 +1423,32 @@ int main(int argc, char **argv) {
         cm->stop();
         return 1;
     }
+
     for (auto &req : requests) camera->queueRequest(req.get());
     {
         std::unique_lock<std::mutex> lk(done_mu);
-        done_cv.wait(lk, [&] { return stopping.load(); });
+        done_cv.wait(lk, [&] { return stopping.load() || g_sigint.load(); });
     }
+    stopping.store(true);
     camera->stop();
     camera->requestCompleted.disconnect(camera.get());
-    int rc = gpr_capture_finish(cap);
+
+    uint64_t final_overruns = 0;
+    {
+        std::lock_guard<std::mutex> tlk(take_mu);
+        final_overruns = take_overruns;
+        close_take();
+    }
     auto t1 = std::chrono::steady_clock::now();
     double elapsed_s = std::chrono::duration<double>(t1 - t0).count();
 
-    gpr_capture_stats stats{};
-    gpr_capture_get_stats(cap, &stats);
-    gpr_capture_destroy(cap);
-    ::fsync(sink.fd);
-    ::close(sink.fd);
+    mon.quit.store(true);
+    if (listen_fd >= 0) { ::shutdown(listen_fd, SHUT_RDWR); ::close(listen_fd); }
+    mon.vf_cv.notify_all();
+    mon.jpeg_cv.notify_all();
+    if (vf_worker.joinable()) vf_worker.join();
+    if (http_server.joinable()) http_server.join();
 
-    /* Release all libcamera buffers/handles before stopping CameraManager. */
     requests.clear();
     allocator.reset();
     config.reset();
@@ -617,12 +1460,16 @@ int main(int argc, char **argv) {
                 "\"width\":%u,\"height\":%u,\"sample_bits\":%u,\"cfa\":\"%s\",\"codec\":\"%.4s\","
                 "\"written\":%llu,\"overruns\":%llu,\"warmup_frames\":%u,\"elapsed_s\":%.3f,"
                 "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
-                "\"colour_gains\":[%.3f,%.3f],\"payload_bytes\":%llu,\"error\":%d}\n",
+                "\"colour_gains\":[%.3f,%.3f],\"noise_alpha_adu\":%.4f,\"noise_read_sigma_adu\":%.4f,"
+                "\"payload_bytes\":%llu,\"error\":%d}\n",
                 camera_id_str.c_str(), negotiated_pf_str.c_str(),
-                raw_width, raw_height, output_sample_bits, mapped.cfa, codec_fourcc,
-                (unsigned long long)stats.written, (unsigned long long)overruns.load(),
-                warmup_frames, elapsed_s, (long long)last_exposure_us, (double)last_gain,
-                (int)last_colour_temp_k, (double)last_cg_r, (double)last_cg_b,
-                (unsigned long long)stats.payload_bytes, rc);
-    return rc == 0 ? 0 : 1;
+                raw_width, raw_height, output_sample_bits, mapped.cfa, active_codec,
+                (unsigned long long)last_stats.written, (unsigned long long)final_overruns,
+                warmup_frames, elapsed_s,
+                (long long)atomic_exposure_us.load(), (double)atomic_gain.load(),
+                (int)atomic_colour_temp_k.load(),
+                (double)atomic_cg_r.load(), (double)atomic_cg_b.load(),
+                (double)last_anscombe.gain_alpha, (double)last_anscombe.read_sigma,
+                (unsigned long long)last_stats.payload_bytes, last_finish_rc);
+    return last_finish_rc == 0 ? 0 : 1;
 }

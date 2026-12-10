@@ -40,7 +40,12 @@ cmake --build build-pi-cam -j4
 Use an SSD (e.g. USB-3 or NVMe at `/mnt/ssd`) for sustained `BL01`/`AN01` capture (`VC-5` Q3 writes ~15 MB/s and even fits on fast SD cards):
 
 ```sh
-# 1. Record 5 seconds (120 frames @ 24 fps) of photon-noise-optimal AN01 RAW
+# 1. Launch the live phone/browser Cinema Monitor HUD (http://<pi-ip>:8080/)
+#    Includes focus peaking, peak-hold focus meter, highlight zebras, RGB histogram,
+#    live 180-deg shutter / ISO / AWB lock controls, and multi-take REC / STOP:
+python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080 --codec an01
+
+# Or record a headless clip directly (with optional synced ALSA WAV audio sidecar):
 python3 tools/gpr_cam.py record \
   --output /mnt/ssd/shot_an01.gvid \
   --codec an01 --width 2028 --height 1520 --fps 24 --frames 120 --queue 12
@@ -57,11 +62,17 @@ python3 tools/gpr_cam.py inspect /mnt/ssd/shot_an01.gvid
 # 3. Recover all verified complete frames if power was cut mid-shot
 python3 tools/gpr_cam.py recover /mnt/ssd/powercut.gvid /mnt/ssd/recovered.gvid
 
-# 4. Export self-contained calibrated DNG sequence for DaVinci Resolve / Lightroom
+# 4. Mount instantly (~120 ms, zero disk extraction, zero macFUSE) as a virtual CinemaDNG folder
+python3 tools/gpr_cam.py mount /mnt/ssd/shot_an01.gvid /tmp/shot_cinemadng
+# Or unpack standalone DNG files to disk:
 python3 tools/gpr_cam.py export /mnt/ssd/shot_an01.gvid --out-dir /mnt/ssd/shot_dng
 
-# 5. Render a calibrated Rec.709 ProRes 422 HQ .mov directly
+# 5. Stream-render a calibrated Rec.709 ProRes 422 HQ .mov via C++ gpr_render_pipe
+#    (~55.8 fps on Apple Silicon Mac, ~4.3 fps on Pi 5, zero temporary TIFF writes)
 python3 tools/gpr_cam.py render /mnt/ssd/shot_an01.gvid --output /mnt/ssd/shot_prores.mov
+
+# 6. Optional: calibrate a custom sensor's Poisson-Gaussian PTC curve from static BL01 clips
+python3 tools/gpr_cam.py calibrate imx477-profile
 ```
 
 ### Measured Live Pi 5 + IMX477 Throughput (0 Overruns Across All Modes)
@@ -69,9 +80,9 @@ python3 tools/gpr_cam.py render /mnt/ssd/shot_an01.gvid --output /mnt/ssd/shot_p
 | Mode & Codec | Resolution @ FPS | Overruns | Data Rate | Compression vs 12-bit RAW |
 | :--- | :--- | :--- | :--- | :--- |
 | **`VC-5` Q3** (fast wavelet) | `2028×1520` @ 24 fps | **0** | **14.7 MB/s** (`1.59 bps`) | **7.5×** |
-| **`AN01`** (photon-noise-optimal) | `2028×1520` @ 24 fps | **0** | **38.3 MB/s** (`4.14 bps` @ gain 16×) | **2.9× – 5.5×** (gain-dependent) |
+| **`AN01`** (gain-adaptive `0.5σ`) | `2028×1520` @ 24 fps | **0** | **35.3 MB/s** (`3.82 bps` @ gain 16×) | **3.1× – 5.5×** (zero bias + DNG `NoiseProfile`) |
 | **`BL01`** (bit-exact lossless) | `2028×1520` @ 24 fps | **0** | **62.6 MB/s** (`6.77 bps` @ gain 16×) | **1.8× – 2.1×** (bit-exact) |
-| **`AN01` Full 12.3 MP** | `4056×3040` @ 10 fps | **0** | **83.1 MB/s** (`5.39 bps` @ gain 16×) | **2.2× – 5.5×** |
+| **`AN01` Full 12.3 MP** | `4056×3040` @ 10 fps | **0** | **61.5 MB/s** (`3.99 bps` @ gain 13.7×) | **3.0× – 5.5×** (**26% smaller** with gain-adaptive PTC) |
 | **`BL01` Full 12.3 MP** | `4056×3040` @ 10 fps | **0** | **127.7 MB/s** (`8.29 bps` @ gain 16×) | **1.45× – 2.1×** (bit-exact) |
 
 ## 4. First-Day Calibration Checklist (15 Minutes)

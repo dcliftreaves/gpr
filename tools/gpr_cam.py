@@ -2,45 +2,59 @@
 """Unified camera-to-Resolve CLI for single-file, crash-proof GPR/GVID RAW video.
 
 Subcommands:
-  record   Capture a single-file .gvid clip (from libcamera or a RAW fixture)
-  inspect  Inspect header, codec (vc5/an01/bl01), END3 integrity, and embedded look
-  recover  Recover all verified complete frames from a truncated/power-cut .gvid
-  export   Extract calibrated editable DNGs (and optional ACES 2.0 AMF sidecar)
-  render   Render a calibrated ProRes 422 HQ .mov (neutral or with gpr.look.v1)
+  record     Capture a single-file .gvid clip (from libcamera or a RAW fixture)
+  live       Launch the HTTP MJPEG live cinema viewfinder (focus peaking, zebras, multi-take REC)
+  inspect    Inspect header, codec (vc5/an01/bl01), END3 integrity, and embedded look
+  recover    Recover all verified complete frames from a truncated/power-cut .gvid
+  export     Extract calibrated editable DNGs (and optional ACES 2.0 AMF sidecar)
+  mount      Mount a .gvid clip as a zero-copy virtual CinemaDNG folder (NFSv3 loopback)
+  render     Stream-render a calibrated ProRes 422 HQ .mov via C++ gpr_render_pipe -> FFmpeg
+  calibrate  Fit a sensor Poisson-Gaussian noise profile from static BL01 .gvid clips
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
+import zlib
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
+import gpr_calibrate_sensor
+import gpr_mount
 import raw_media
 import stock_look
 import stock_video
 
 
-def find_binary(name: str, explicit: Path = None) -> Path:
+def find_binary(name: str, explicit: Path = None, hint_bin: Path = None) -> Path:
     if explicit:
         return explicit
-    candidates = [
-        REPO_ROOT / "build/raw-video-sdk" / name,
-        REPO_ROOT / "build/raw-video-sdk/source/app/stock_video" / name,
-        REPO_ROOT / "build/raw-video" / name,
-        REPO_ROOT / "build/raw-video/source/app/stock_video" / name,
-        REPO_ROOT / "build-pi-cam" / name,
-        REPO_ROOT / "build-pi-cam/source/app/stock_video" / name,
+    ext = ".exe" if os.name == "nt" and not name.endswith(".exe") else ""
+    names = [name + ext, name] if ext else [name]
+    roots = [
+        REPO_ROOT / "build/raw-video-sdk",
+        REPO_ROOT / "build/raw-video-sdk/source/app/stock_video",
+        REPO_ROOT / "build/raw-video",
+        REPO_ROOT / "build/raw-video/source/app/stock_video",
+        REPO_ROOT / "build-pi-cam",
+        REPO_ROOT / "build-pi-cam/source/app/stock_video",
     ]
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
+    if hint_bin:
+        hp = Path(hint_bin).resolve().parent
+        roots = [hp, hp.parent, hp.parent.parent, hp.parent.parent.parent] + roots
+    for r in roots:
+        for nm in names:
+            for sub in (r / nm, r / "Release" / nm, r / "Debug" / nm):
+                if sub.is_file() and os.access(sub, os.X_OK):
+                    return sub
     which = shutil.which(name)
     if which:
         return Path(which)
@@ -54,19 +68,21 @@ def run(cmd):
     return res
 
 
-def cmd_record(args):
-    clip_meta_tmp = None
-    try:
-        clip_meta_path = args.clip_metadata
-        if args.look:
-            look_data = stock_look.validate(json.loads(args.look.read_text()))
-            base = json.loads(clip_meta_path.read_text()) if clip_meta_path else {"source_kind": "gpr_cam"}
-            base["look"] = look_data
-            clip_meta_tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-            json.dump(base, clip_meta_tmp)
-            clip_meta_tmp.close()
-            clip_meta_path = Path(clip_meta_tmp.name)
+def _prepare_clip_meta_with_look(clip_meta_path: Path, look_path: Path):
+    if not look_path:
+        return clip_meta_path, None
+    look_data = stock_look.validate(json.loads(look_path.read_text()))
+    base = json.loads(clip_meta_path.read_text()) if clip_meta_path else {"source_kind": "gpr_cam"}
+    base["look"] = look_data
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(base, tmp)
+    tmp.close()
+    return Path(tmp.name), Path(tmp.name)
 
+
+def cmd_record(args):
+    clip_meta_path, clip_meta_tmp = _prepare_clip_meta_with_look(args.clip_metadata, args.look)
+    try:
         if args.input:
             capture = find_binary("gpr_capture_app", args.capture_bin)
             cmd = [
@@ -98,6 +114,7 @@ def cmd_record(args):
                 "--warmup-frames", args.warmup_frames,
                 "--fps", args.fps,
                 "--queue", args.queue,
+                "--step-sigma", args.step_sigma,
             ]
             if args.width and args.height:
                 cmd += ["--width", args.width, "--height", args.height]
@@ -105,6 +122,10 @@ def cmd_record(args):
                 cmd += ["--shutter-us", args.shutter_us]
             if args.gain:
                 cmd += ["--gain", args.gain]
+            if args.http_port:
+                cmd += ["--http-port", args.http_port]
+            if args.audio_device:
+                cmd += ["--audio-device", args.audio_device]
             if args.prefer_16bit:
                 cmd.append("--prefer-16bit")
             if clip_meta_path:
@@ -112,8 +133,44 @@ def cmd_record(args):
             res = run(cmd)
             print(res.stdout, end="")
     finally:
-        if clip_meta_tmp and Path(clip_meta_tmp.name).exists():
-            Path(clip_meta_tmp.name).unlink()
+        if clip_meta_tmp and clip_meta_tmp.exists():
+            clip_meta_tmp.unlink()
+
+
+def cmd_live(args):
+    clip_meta_path, clip_meta_tmp = _prepare_clip_meta_with_look(args.clip_metadata, args.look)
+    try:
+        libcam = find_binary("gpr_libcamera_app", args.libcamera_bin)
+        cmd = [
+            str(libcam),
+            "--live",
+            "--output-dir", str(args.out_dir),
+            "--http-port", str(args.port),
+            "--codec", str(args.codec),
+            "--quality", str(args.quality),
+            "--fps", str(args.fps),
+            "--queue", str(args.queue),
+            "--warmup-frames", str(args.warmup_frames),
+            "--step-sigma", str(args.step_sigma),
+        ]
+        if args.width and args.height:
+            cmd += ["--width", str(args.width), "--height", str(args.height)]
+        if args.shutter_us:
+            cmd += ["--shutter-us", str(args.shutter_us)]
+        if args.gain:
+            cmd += ["--gain", str(args.gain)]
+        if args.audio_device:
+            cmd += ["--audio-device", str(args.audio_device)]
+        if args.prefer_16bit:
+            cmd.append("--prefer-16bit")
+        if clip_meta_path:
+            cmd += ["--clip-metadata", str(clip_meta_path)]
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            raise SystemExit(rc)
+    finally:
+        if clip_meta_tmp and clip_meta_tmp.exists():
+            clip_meta_tmp.unlink()
 
 
 def cmd_inspect(args):
@@ -136,12 +193,10 @@ def cmd_recover(args):
     if not frames:
         raise ValueError("No complete verified frames found to recover")
 
-    # Re-read exact raw clip header + metadata bytes to preserve codec FourCC and clip metadata verbatim
     with args.input.open("rb") as f:
         raw_hdr = f.read(64)
         raw_meta = f.read(header["_metadata_size"])
 
-    import struct, zlib
     crc = zlib.crc32(raw_meta, zlib.crc32(raw_hdr))
     total_payload = 0
     last_ts = 0
@@ -197,133 +252,223 @@ def cmd_export(args):
     print(res.stdout, end="")
 
 
-def cmd_render(args):
-    """One-step calibrated ProRes 422 HQ render (neutral or with a gpr.look.v1 recipe)."""
-    import numpy as np
-    import tifffile
+def cmd_mount(args):
+    gpr_mount.run_mount(
+        args.clip, args.mountpoint,
+        render_pipe_bin=args.render_pipe_bin,
+        metadata_file=args.metadata_file,
+        recover=args.recover,
+        cache_frames=args.cache_frames,
+        port=args.port,
+        serve_only=args.serve_only,
+        ready_file=args.ready_file,
+    )
 
+
+def _extract_frame_cal_from_rmeta(rmeta: dict, sample_bits: int, d50_xyz, xyz_d50_to_rec709):
+    import numpy as np
+    tags = {t["code"]: t for t in rmeta.get("image", [])} if isinstance(rmeta, dict) else {}
+    if 50714 in tags:
+        bl_vals = raw_media.values(tags[50714])
+        black = float(sum(bl_vals) / len(bl_vals))
+    else:
+        black = 0.0
+    if 50717 in tags:
+        white = float(raw_media.values(tags[50717])[0])
+    else:
+        white = float((1 << sample_bits) - 1)
+    if 50721 in tags:
+        cm = np.array(raw_media.values(tags[50721]), dtype=np.float64).reshape(3, 3)
+        raw_ref = np.maximum(cm @ d50_xyz, 1e-4)
+        m = xyz_d50_to_rec709 @ np.linalg.inv(cm) @ np.diag(raw_ref)
+        m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
+    else:
+        m = np.eye(3, dtype=np.float32)
+    if 50728 in tags:
+        asn = np.array(raw_media.values(tags[50728]), dtype=np.float64)
+        wb = ((1.0 / asn) / (1.0 / asn[1])).astype(np.float32)
+    else:
+        wb = np.ones(3, dtype=np.float32)
+    return black, white, wb, m
+
+
+def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool):
+    import numpy as np
+    d50_xyz = np.array([0.96422, 1.00000, 0.82521], dtype=np.float64)
+    xyz_d50_to_rec709 = np.array([
+        [ 3.1338561, -1.6168667, -0.4906146],
+        [-0.9787684,  1.9161415,  0.0334540],
+        [ 0.0719453, -0.2289914,  1.4052427],
+    ], dtype=np.float64)
+
+    cals = []
+    with clip_path.open("rb") as f:
+        hdr = stock_video.read_header(f)
+        bits = hdr["sample_bits"]
+        fixed_cal = _extract_frame_cal_from_rmeta(ext_meta, bits, d50_xyz, xyz_d50_to_rec709) if ext_meta else None
+        if hdr["version"] == 2:
+            while True:
+                rec_hdr = f.read(32)
+                if len(rec_hdr) < 32:
+                    break
+                magic, _, _, _, _, psize, _ = struct.unpack("<4sHHQQQI", rec_hdr)
+                if magic != b"FRM2":
+                    break
+                f.seek(psize, os.SEEK_CUR)
+                cals.append(fixed_cal or (0.0, float((1 << bits) - 1), np.ones(3), np.eye(3)))
+        else:
+            f.seek(64 + hdr["_metadata_size"])
+            file_len = clip_path.stat().st_size
+            clip_rmeta = None
+            if isinstance(hdr.get("metadata"), dict):
+                hm = hdr["metadata"]
+                clip_rmeta = hm if hm.get("schema") == raw_media.SCHEMA else hm.get("raw_metadata")
+            while True:
+                rec = f.read(48)
+                if len(rec) < 48 or rec[:4] == b"END3":
+                    break
+                if rec[:4] != b"FRM3":
+                    break
+                _, rbytes, _, _, psize, msize, _, _, hcrc = struct.unpack("<4sIQQQIIII", rec)
+                if rbytes != 48 or zlib.crc32(rec[:44]) != hcrc:
+                    if recover:
+                        break
+                    raise ValueError("Corrupt FRM3 header")
+                fmeta_bytes = f.read(msize) if msize else b""
+                if len(fmeta_bytes) != msize or (f.tell() + psize > file_len):
+                    if recover:
+                        break
+                    raise ValueError("Truncated FRM3 payload")
+                f.seek(psize, os.SEEK_CUR)
+                if fixed_cal:
+                    cals.append(fixed_cal)
+                else:
+                    fmeta = stock_video.decode_metadata(fmeta_bytes) if fmeta_bytes else None
+                    rmeta = None
+                    if isinstance(fmeta, dict):
+                        rmeta = fmeta if fmeta.get("schema") == raw_media.SCHEMA else fmeta.get("raw_metadata")
+                    if rmeta is None:
+                        rmeta = clip_rmeta
+                    cals.append(_extract_frame_cal_from_rmeta(rmeta, bits, d50_xyz, xyz_d50_to_rec709))
+    return hdr, cals
+
+
+def cmd_render(args):
+    """Stream-render a calibrated ProRes 422 HQ .mov via C++ gpr_render_pipe -> FFmpeg (zero temp TIFFs)."""
     if args.output.exists():
         raise FileExistsError(f"Output already exists: {args.output}")
-    decoder = find_binary("stock_video", args.decoder_bin)
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required for ProRes rendering")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        ext_dir = root / "dngs"
-        tiff_dir = root / "tiffs"
-        tiff_dir.mkdir()
-        cmd = [
-            sys.executable, TOOLS_DIR / "stock_video.py", "extract", args.clip,
-            "--decoder", decoder, "--out-dir", ext_dir, "--editable", "dng",
+    t0 = time.monotonic()
+    ext_meta = stock_video.decode_metadata(args.metadata_file.read_bytes()) if args.metadata_file else None
+    hdr, cals = _scan_clip_frame_calibrations(args.clip, ext_meta, args.recover)
+    if not cals:
+        raise RuntimeError("No readable frames in clip")
+    fps = max(1, round(hdr["fps_num"] / hdr["fps_den"]))
+
+    if args.look:
+        look = stock_look.validate(json.loads(args.look.read_text()))
+    elif isinstance(hdr.get("metadata"), dict) and hdr["metadata"].get("look"):
+        look = stock_look.validate(hdr["metadata"]["look"])
+    else:
+        look = stock_look.default_look("neutral-reference", exposure_ev=0.0)
+
+    render_pipe = find_binary("gpr_render_pipe", args.render_pipe_bin, hint_bin=args.decoder_bin)
+    cdl = look["cdl"]
+    grain = look.get("grain") or {}
+    g_sigma = float(grain.get("sigma", 0.0)) if grain.get("enabled") else 0.0
+    g_seed = int(grain.get("seed_base", 0))
+
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as sf:
+        spec_file = Path(sf.name)
+        sf.write(
+            f"LOOK {look['exposure_ev']:.6f} "
+            f"{cdl['slope'][0]:.6f} {cdl['slope'][1]:.6f} {cdl['slope'][2]:.6f} "
+            f"{cdl['offset'][0]:.6f} {cdl['offset'][1]:.6f} {cdl['offset'][2]:.6f} "
+            f"{cdl['power'][0]:.6f} {cdl['power'][1]:.6f} {cdl['power'][2]:.6f} "
+            f"{cdl['saturation']:.6f} {float(look.get('highlight_knee', 0.0)):.6f} "
+            f"{g_sigma:.6f} {g_seed}\n"
+        )
+        for black, white, wb, m in cals:
+            m_flat = " ".join(f"{float(v):.7f}" for v in m.reshape(-1))
+            sf.write(f"FRAME {black:.4f} {white:.4f} {float(wb[0]):.6f} {float(wb[1]):.6f} {float(wb[2]):.6f} {m_flat}\n")
+
+    try:
+        pipe_cmd = [
+            str(render_pipe),
+            "--clip", str(args.clip),
+            "--spec", str(spec_file),
+            "--threads", str(args.threads),
         ]
-        if args.metadata_file:
-            cmd += ["--metadata-file", args.metadata_file]
-        res = run(cmd)
-        receipt = json.loads(res.stdout)
-        hdr = receipt["header"]
-        fps = max(1, round(hdr["fps_num"] / hdr["fps_den"]))
+        if args.recover:
+            pipe_cmd.append("--recover")
 
-        # Determine look: explicit --look > embedded clip metadata look > neutral default
-        if args.look:
-            look = stock_look.validate(json.loads(args.look.read_text()))
-        elif isinstance(hdr.get("metadata"), dict) and hdr["metadata"].get("look"):
-            look = stock_look.validate(hdr["metadata"]["look"])
-        else:
-            look = stock_look.default_look("neutral-reference", exposure_ev=0.0)
-
-        # DNG ColorMatrix1 maps CIE XYZ (D50 PCS) -> raw camera RGB; Bradford-adapted XYZ(D50) -> Rec.709(D65):
-        d50_xyz = np.array([0.96422, 1.00000, 0.82521], dtype=np.float64)
-        xyz_d50_to_rec709 = np.array([
-            [ 3.1338561, -1.6168667, -0.4906146],
-            [-0.9787684,  1.9161415,  0.0334540],
-            [ 0.0719453, -0.2289914,  1.4052427],
-        ], dtype=np.float64)
-
-        def interp_rb(plane, cy, cx):
-            h2, w2 = plane.shape
-            cp = np.pad(plane, 1, mode="edge")
-            dx = 1 if cx == 0 else 0
-            dy = 1 if cy == 0 else 0
-            out = np.empty((h2 * 2, w2 * 2), dtype=np.float32)
-            out[cy::2, cx::2] = cp[1:-1, 1:-1]
-            out[cy::2, 1 - cx::2] = 0.5 * (cp[1:-1, dx:dx + w2] + cp[1:-1, dx + 1:dx + 1 + w2])
-            out[1 - cy::2, cx::2] = 0.5 * (cp[dy:dy + h2, 1:-1] + cp[dy + 1:dy + 1 + h2, 1:-1])
-            out[1 - cy::2, 1 - cx::2] = 0.25 * (
-                cp[dy:dy + h2, dx:dx + w2] + cp[dy:dy + h2, dx + 1:dx + 1 + w2] +
-                cp[dy + 1:dy + 1 + h2, dx:dx + w2] + cp[dy + 1:dy + 1 + h2, dx + 1:dx + 1 + w2]
-            )
-            return out
-
-        dngs = sorted(ext_dir.glob("*.dng"))
-        if not dngs:
-            raise RuntimeError("No editable DNGs extracted")
-        for idx, dng in enumerate(dngs):
-            with tifffile.TiffFile(dng) as f:
-                p = f.pages[0]
-                bl = p.tags[50714].value if 50714 in p.tags else 0
-                black = bl[0] / bl[1] if isinstance(bl, tuple) and len(bl) == 2 else (float(bl[0]) if isinstance(bl, (tuple, list)) else float(bl))
-                wl = p.tags[50717].value if 50717 in p.tags else ((1 << hdr["sample_bits"]) - 1)
-                white = float(wl[0]) if isinstance(wl, (tuple, list)) else float(wl)
-                if 50721 in p.tags:
-                    cm_raw = p.tags[50721].value
-                    cm = np.array([cm_raw[2 * i] / cm_raw[2 * i + 1] for i in range(9)], dtype=np.float64).reshape(3, 3)
-                    raw_ref = np.maximum(cm @ d50_xyz, 1e-4)
-                    m = xyz_d50_to_rec709 @ np.linalg.inv(cm) @ np.diag(raw_ref)
-                    m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
-                else:
-                    m = np.eye(3, dtype=np.float32)
-                if 50728 in p.tags:
-                    asn_raw = p.tags[50728].value
-                    asn = np.array([asn_raw[2 * i] / asn_raw[2 * i + 1] for i in range(3)], dtype=np.float64)
-                    wb = ((1.0 / asn) / (1.0 / asn[1])).astype(np.float32)
-                else:
-                    wb = np.ones(3, dtype=np.float32)
-                bayer = p.asarray()
-
-            x = np.clip((bayer.astype(np.float32) - black) / max(1.0, white - black), 0.0, 1.0)
-            # Full-resolution CFA-aware bilinear demosaic for RGGB, BGGR, GBRG, and GRBG
-            cfa = hdr["bayer"]
-            pos = {ch: [] for ch in "RGB"}
-            for i, ch in enumerate(cfa):
-                pos[ch].append((i // 2, i % 2))
-            ry, rx = pos["R"][0]
-            by, bx = pos["B"][0]
-            R = interp_rb(x[ry::2, rx::2], ry, rx)
-            B = interp_rb(x[by::2, bx::2], by, bx)
-            xp = np.pad(x, 1, mode="edge")
-            g4 = 0.25 * (xp[:-2, 1:-1] + xp[2:, 1:-1] + xp[1:-1, :-2] + xp[1:-1, 2:])
-            G = x.copy()
-            G[ry::2, rx::2] = g4[ry::2, rx::2]
-            G[by::2, bx::2] = g4[by::2, bx::2]
-
-            rgb = np.stack([R * wb[0], G * wb[1], B * wb[2]], axis=-1)
-            lin = np.clip(np.tensordot(rgb, m.T, axes=1), 0.0, 4.0)
-            out16 = stock_look.apply_look_linear(lin, look, frame_index=idx)
-            tifffile.imwrite(tiff_dir / f"{idx:06d}.tiff", out16)
-
-        run([
+        wav_sidecar = args.audio or Path(str(args.clip) + ".wav")
+        ff_cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-framerate", str(fps),
-            "-i", str(tiff_dir / "%06d.tiff"),
+            "-f", "rawvideo", "-pix_fmt", "rgb48le",
+            "-s", f"{hdr['width']}x{hdr['height']}",
+            "-r", str(fps),
+            "-i", "pipe:0",
+        ]
+        has_audio = wav_sidecar and wav_sidecar.is_file()
+        if has_audio:
+            sync_json = Path(str(args.clip) + ".audio_sync.json")
+            if sync_json.is_file():
+                sdata = json.loads(sync_json.read_text())
+                lead_s = float(sdata.get("video_minus_audio_offset_ms", 0.0)) / 1000.0
+                if abs(lead_s) > 0.002:
+                    ff_cmd += ["-ss", f"{max(0.0, lead_s):.4f}"]
+            ff_cmd += ["-i", str(wav_sidecar)]
+
+        ff_cmd += [
             "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-            "-movflags", "+faststart",
-            args.output,
-        ])
+        ]
+        if has_audio:
+            ff_cmd += ["-c:a", "pcm_s16le", "-shortest"]
+        ff_cmd += ["-movflags", "+faststart", str(args.output)]
 
+        p_src = subprocess.Popen(pipe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_ff = subprocess.Popen(ff_cmd, stdin=p_src.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_src.stdout.close()
+        _, ff_err = p_ff.communicate()
+        src_err = p_src.stderr.read()
+        p_src.stderr.close()
+        rc_src = p_src.wait()
+        if rc_src != 0:
+            raise RuntimeError(f"gpr_render_pipe failed ({rc_src}): {src_err.decode('utf-8', 'replace')}")
+        if p_ff.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed ({p_ff.returncode}): {ff_err.decode('utf-8', 'replace')}")
+    finally:
+        if spec_file.exists():
+            spec_file.unlink()
+
+    elapsed_s = max(1e-6, time.monotonic() - t0)
     print(json.dumps({
         "schema": "gpr.cam_render.v1",
+        "engine": "gpr_render_pipe_cpp",
         "clip": str(args.clip),
         "output": str(args.output),
         "codec": hdr["codec"],
-        "frames": len(dngs),
+        "frames": len(cals),
         "fps": fps,
+        "render_elapsed_s": round(elapsed_s, 3),
+        "render_fps": round(len(cals) / elapsed_s, 2),
         "look_name": look["name"],
         "look_sha256": stock_look.recipe_sha256(look),
+        "audio_muxed": bool(has_audio),
         "bytes": args.output.stat().st_size,
     }, indent=2))
+
+
+def cmd_calibrate(args):
+    if args.cal_cmd == "imx477-profile":
+        gpr_calibrate_sensor.cmd_imx477_default(args)
+    else:
+        gpr_calibrate_sensor.cmd_analyze(args)
 
 
 def main():
@@ -342,6 +487,9 @@ def main():
     r.add_argument("--height", type=int, default=0)
     r.add_argument("--shutter-us", type=int, default=0, help="Manual shutter speed in microseconds (0 = AE)")
     r.add_argument("--gain", type=float, default=0.0, help="Manual analogue gain (0 = AGC)")
+    r.add_argument("--step-sigma", type=float, default=0.50, help="AN01 quantization step in noise sigma units")
+    r.add_argument("--http-port", type=int, default=0, help="Optional HTTP port for live browser viewfinder")
+    r.add_argument("--audio-device", default="", help="Optional ALSA audio device for synchronized WAV sidecar")
     r.add_argument("--prefer-16bit", action="store_true", help="Keep 16-bit RP1 CFE words instead of native 12-bit")
     r.add_argument("--cfa", default="RGGB")
     r.add_argument("--sample-bits", type=int, choices=(12, 14, 16), default=12)
@@ -353,6 +501,25 @@ def main():
     r.add_argument("--paced", action="store_true")
     r.add_argument("--capture-bin", type=Path)
     r.add_argument("--libcamera-bin", type=Path)
+
+    lv = sub.add_parser("live", help="Launch live browser cinema viewfinder (focus peaking, zebras, multi-take REC)")
+    lv.add_argument("--out-dir", type=Path, required=True, help="Directory where recorded takes will be saved")
+    lv.add_argument("--port", type=int, default=8080, help="HTTP port for browser HUD (default 8080)")
+    lv.add_argument("--codec", choices=("vc5", "an01", "bl01"), default="an01")
+    lv.add_argument("--quality", type=int, choices=range(6), default=3)
+    lv.add_argument("--fps", type=int, default=24)
+    lv.add_argument("--queue", type=int, default=12)
+    lv.add_argument("--warmup-frames", type=int, default=10)
+    lv.add_argument("--width", type=int, default=2028)
+    lv.add_argument("--height", type=int, default=1520)
+    lv.add_argument("--shutter-us", type=int, default=0)
+    lv.add_argument("--gain", type=float, default=0.0)
+    lv.add_argument("--step-sigma", type=float, default=0.50)
+    lv.add_argument("--audio-device", default="")
+    lv.add_argument("--prefer-16bit", action="store_true")
+    lv.add_argument("--clip-metadata", type=Path)
+    lv.add_argument("--look", type=Path)
+    lv.add_argument("--libcamera-bin", type=Path)
 
     i = sub.add_parser("inspect", help="Inspect a .gvid clip and optionally export its ACES 2.0 AMF look")
     i.add_argument("clip", type=Path)
@@ -371,16 +538,52 @@ def main():
     e.add_argument("--recover", action="store_true")
     e.add_argument("--decoder-bin", type=Path)
 
+    mnt = sub.add_parser("mount", help="Mount a .gvid clip as a zero-copy virtual CinemaDNG folder")
+    mnt.add_argument("clip", type=Path)
+    mnt.add_argument("mountpoint", nargs="?", type=Path)
+    mnt.add_argument("--metadata-file", type=Path)
+    mnt.add_argument("--recover", action="store_true")
+    mnt.add_argument("--cache-frames", type=int, default=16)
+    mnt.add_argument("--port", type=int, default=0)
+    mnt.add_argument("--serve-only", action="store_true")
+    mnt.add_argument("--ready-file", type=Path)
+    mnt.add_argument("--render-pipe-bin", type=Path)
+
     ren = sub.add_parser("render", help="Render a calibrated ProRes 422 HQ .mov from a .gvid clip")
     ren.add_argument("clip", type=Path)
     ren.add_argument("--output", type=Path, required=True)
     ren.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON (overrides embedded clip look)")
     ren.add_argument("--metadata-file", type=Path)
+    ren.add_argument("--audio", type=Path, help="Optional WAV audio file (auto-detected if <clip>.wav exists)")
+    ren.add_argument("--threads", type=int, default=4)
+    ren.add_argument("--recover", action="store_true")
+    ren.add_argument("--render-pipe-bin", type=Path)
     ren.add_argument("--decoder-bin", type=Path)
 
+    cal = sub.add_parser("calibrate", help="Fit sensor Poisson-Gaussian PTC noise curve from BL01 clips")
+    csub = cal.add_subparsers(dest="cal_cmd", required=True)
+    ca = csub.add_parser("analyze")
+    ca.add_argument("clip", nargs="+")
+    ca.add_argument("--sample-bits", type=int, default=12)
+    ca.add_argument("--black-level", type=float, default=256.0)
+    ca.add_argument("--white-level", type=float, default=4095.0)
+    ca.add_argument("--sensor-name", default="Custom Sensor")
+    ca.add_argument("--decoder-bin", type=Path)
+    ca.add_argument("--output", type=Path)
+    cd = csub.add_parser("imx477-profile")
+    cd.add_argument("--output", type=Path)
+
     args = p.parse_args()
-    {"record": cmd_record, "inspect": cmd_inspect, "recover": cmd_recover,
-     "export": cmd_export, "render": cmd_render}[args.cmd](args)
+    {
+        "record": cmd_record,
+        "live": cmd_live,
+        "inspect": cmd_inspect,
+        "recover": cmd_recover,
+        "export": cmd_export,
+        "mount": cmd_mount,
+        "render": cmd_render,
+        "calibrate": cmd_calibrate,
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":

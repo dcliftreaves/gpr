@@ -14,6 +14,12 @@ static ptrdiff_t read_header_bytes(void *user,uint8_t *bytes,size_t size) {
 static int unexpected_write(void *user,const uint8_t *bytes,size_t size) {
     (void)user;(void)bytes;(void)size;++writes;return 0;
 }
+struct mem_sink { uint8_t buf[65536]; size_t len; };
+static int mem_write(void *user,const uint8_t *bytes,size_t size) {
+    struct mem_sink *s=(struct mem_sink *)user;
+    if (s->len+size>sizeof s->buf) return -1;
+    memcpy(s->buf+s->len,bytes,size); s->len+=size; return 0;
+}
 
 static uint32_t slow_crc(uint32_t crc,const uint8_t *p,size_t n) {
     crc ^= UINT32_MAX;
@@ -74,6 +80,32 @@ int main(void) {
     for (unsigned offset=0;offset<8;++offset) for (size_t n=0;n<=1024;++n) {
         uint32_t seed=(uint32_t)(n*171871u);
         if (gpr_gvid_crc32(seed,data+offset,n)!=slow_crc(seed,data+offset,n)) return 5;
+    }
+    /* Verify per-frame gain-adaptive AN01 submission and parameter validation. */
+    {
+        struct mem_sink sink={0};
+        gpr_capture_config config={0};
+        gpr_capture_callbacks callbacks={mem_write,0,&sink};
+        uint16_t pixels[48*48];
+        for (size_t i=0;i<48*48;++i) pixels[i]=(uint16_t)(256+(i%1024));
+        config.video=(gpr_gvid_config){48,48,24,1,3,12,{'B','G','G','R'}};
+        config.stride_bytes=48*2; config.max_inflight=2;
+        if (gpr_capture_create_with_codec(&config,"AN01",&callbacks,&capture)!=GPR_CAPTURE_OK || !capture) return 20;
+        gpr_capture_frame frame={pixels,sizeof pixels,0,1000,NULL,0,NULL,NULL};
+        gpr_anscombe_params bad={256,4095,0.0f,1.5f,0.5f};
+        if (gpr_capture_submit_anscombe(capture,&frame,&bad,0)!=GPR_CAPTURE_INVALID) return 21;
+        gpr_anscombe_params good={256,4095,1.52f,4.97f,0.5f};
+        if (gpr_capture_submit_anscombe(capture,&frame,&good,1000)!=GPR_CAPTURE_OK) return 22;
+        if (gpr_capture_finish(capture)!=GPR_CAPTURE_OK) return 23;
+        gpr_capture_destroy(capture); capture=NULL;
+        struct header_source src={sink.buf,sink.len,0};
+        gpr_gvid_reader *reader=NULL; gpr_gvid_frame_view view;
+        if (gpr_gvid_reader_create(read_header_bytes,&src,0,&reader)) return 24;
+        if (gpr_gvid_reader_next(reader,&view)!=GPR_GVID_FRAME) return 25;
+        uint16_t decoded[48*48];
+        if (gpr_bayer_anscombe_decode(view.payload,view.payload_size,decoded,48,48,12)!=GPR_AN_OK) return 26;
+        if (gpr_gvid_reader_next(reader,&view)!=GPR_GVID_DONE || !gpr_gvid_reader_end_verified(reader)) return 27;
+        gpr_gvid_reader_close(reader);
     }
     gpr_capture_cancel(NULL); gpr_capture_destroy(NULL);
     return 0;
