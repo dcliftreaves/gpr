@@ -25,6 +25,7 @@ import tifffile
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
+import gpr_cam
 import gpr_mount
 import stock_look
 from raw_media_test import metadata
@@ -284,6 +285,274 @@ class GprCamTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_an02_wavelet_anscombe_end_to_end(self):
+        """Verify AN02 (Wavelet + Anscombe) record -> inspect -> recover -> export -> virtual mount -> ProRes render."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Use 132x100 so per-CFA planes are 66x50 -> level-1 odd 33x25, exercising odd-dimension 5/3 lifting!
+            w, h, bits = 132, 100, 12
+            rng = np.random.default_rng(42)
+            yy, xx = np.mgrid[0:h, 0:w]
+            clean = 256.0 + 1800.0 * (xx / float(w)) + 700.0 * (yy / float(h))
+            noisy = np.clip(np.round(clean + rng.normal(0.0, 12.0, size=(h, w))), 0, 4095).astype(np.uint16)
+            raw_path = root / "an02.raw"
+            noisy.tofile(raw_path)
+            meta_path = root / "cal.json"
+            meta_path.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            clip_an01 = root / "shot_an01.gvid"
+            clip_an02 = root / "shot_an02.gvid"
+            for codec, dst_clip in (("an01", clip_an01), ("an02", clip_an02)):
+                subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                    "--input", str(raw_path), "--source-metadata", str(meta_path),
+                    "--output", str(dst_clip), "--width", str(w), "--height", str(h),
+                    "--cfa", "BGGR", "--sample-bits", str(bits),
+                    "--codec", codec, "--frames", "3", "--fps", "24",
+                    "--workspace-mib", "0", "--capture-bin", str(args.capture),
+                ], check=True, capture_output=True, text=True)
+
+            # AN02 must compress substantially smaller than AN01 on photon-noisy smooth gradients
+            self.assertLess(clip_an02.stat().st_size, clip_an01.stat().st_size * 0.75)
+
+            insp = subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "inspect", str(clip_an02),
+            ], check=True, capture_output=True, text=True)
+            info = json.loads(insp.stdout)
+            self.assertEqual(info["header"]["codec"], "bayer_anscombe_wavelet")
+            self.assertEqual(info["frame_count"], 3)
+            self.assertTrue(info["end_marker_verified"])
+
+            # Power-cut recover (truncate into final frame payload)
+            broken = root / "broken_an02.gvid"
+            broken.write_bytes(clip_an02.read_bytes()[:-500])
+            rec_clip = root / "recovered_an02.gvid"
+            rec_res = subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "recover", str(broken), str(rec_clip),
+            ], check=True, capture_output=True, text=True)
+            rec_json = json.loads(rec_res.stdout)
+            self.assertFalse(rec_json["source_was_complete"])
+            self.assertGreaterEqual(rec_json["recovered_frames"], 2)
+
+            # Export DNG + verify VirtualCinemaDngArchive matches byte-for-byte
+            exp_dir = root / "exp_an02"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "export", str(clip_an02),
+                "--out-dir", str(exp_dir), "--decoder-bin", str(args.decoder),
+            ], check=True, capture_output=True, text=True)
+            dng0_bytes = (exp_dir / "000000.dng").read_bytes()
+            dng0_arr = tifffile.imread(exp_dir / "000000.dng")
+            self.assertEqual(dng0_arr.shape, (h, w))
+            self.assertLess(abs(float(dng0_arr.mean()) - float(clean.mean())), 15.0)
+
+            arc = gpr_mount.VirtualCinemaDngArchive(clip_an02, args.render_pipe, cache_frames=2)
+            self.assertEqual(arc.read_entry_slice(arc.by_name["000000.dng"], 0, len(dng0_bytes) + 64), dng0_bytes)
+
+            if shutil.which("ffmpeg"):
+                mov = root / "an02.mov"
+                ren_out = subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "render", str(clip_an02),
+                    "--output", str(mov),
+                    "--render-pipe-bin", str(args.render_pipe),
+                    "--decoder-bin", str(args.decoder),
+                ], check=True, capture_output=True, text=True)
+                ren_info = json.loads(ren_out.stdout)
+                self.assertEqual(ren_info["codec"], "bayer_anscombe_wavelet")
+                self.assertEqual(ren_info["demosaic"], "ha")
+                self.assertTrue(ren_info["defect_pixel_correction"])
+                self.assertTrue(mov.is_file() and mov.stat().st_size > 1000)
+
+    def test_defect_pixel_suppression_dpc(self):
+        """Verify --dpc on heals isolated dead (0) and hot (4095) Bayer pixels while --dpc off leaves spikes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 64, 48, 12
+            raw_arr = np.full((h, w), 1200, dtype=np.uint16)
+            raw_arr[20, 20] = 0      # isolated dead pixel on B phase
+            raw_arr[29, 41] = 4095   # isolated hot pixel on R phase
+            raw_path = root / "dpc.raw"
+            raw_arr.tofile(raw_path)
+            meta_path = root / "cal.json"
+            meta_path.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            clip = root / "dpc.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_path), "--source-metadata", str(meta_path),
+                "--output", str(clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "1", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+
+            spec_path = root / "neutral_spec.txt"
+            spec_path.write_text(
+                "LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0\n"
+                "FRAME 256.0 4095.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0\n"
+            )
+
+            def render_rgb48(dpc_flag: str):
+                out_raw = root / f"out_{dpc_flag}.rgb48"
+                subprocess.run([
+                    str(args.render_pipe), "--clip", str(clip),
+                    "--spec", str(spec_path), "--demosaic", "ha",
+                    "--dpc", dpc_flag, "--output-raw", str(out_raw),
+                ], check=True, capture_output=True)
+                return np.fromfile(out_raw, dtype="<u2").reshape(h, w, 3).astype(np.float64)
+
+            rgb_off = render_rgb48("off")
+            rgb_on = render_rgb48("on")
+            med_val = float(np.median(rgb_on))
+            self.assertGreater(np.max(np.abs(rgb_off - med_val)), 20000.0)
+            self.assertLess(np.max(np.abs(rgb_on - med_val)), 64.0)
+
+    def test_hamilton_adams_vs_bilinear_demosaic(self):
+        """Verify --demosaic ha suppresses false-color zippering on sharp high-contrast achromatic edges vs bilinear."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 128, 96, 12
+            # Sharp achromatic vertical & horizontal step bars (pure neutral grey: true R == G == B everywhere)
+            yy, xx = np.mgrid[0:h, 0:w]
+            bars_v = ((xx // 6) % 2 == 0)
+            bars_h = ((yy // 6) % 2 == 0)
+            # Left half has sharp vertical bars, right half has sharp horizontal bars
+            pattern = np.where(xx < (w // 2), bars_v, bars_h)
+            raw_arr = np.where(pattern, 3200, 700).astype(np.uint16)
+            raw_path = root / "bars.raw"
+            raw_arr.tofile(raw_path)
+            meta_path = root / "cal.json"
+            meta_path.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            clip = root / "bars.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_path), "--source-metadata", str(meta_path),
+                "--output", str(clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "1", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+
+            spec_path = root / "neutral_spec.txt"
+            spec_path.write_text(
+                "LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0\n"
+                "FRAME 256.0 4095.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0\n"
+            )
+
+            def render_mode(mode: str):
+                out_raw = root / f"bars_{mode}.rgb48"
+                subprocess.run([
+                    str(args.render_pipe), "--clip", str(clip),
+                    "--spec", str(spec_path), "--demosaic", mode,
+                    "--dpc", "on", "--output-raw", str(out_raw),
+                ], check=True, capture_output=True)
+                # Exclude 4px border and 4px center seam between vertical & horizontal test halves
+                rgb = np.fromfile(out_raw, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+                mask = np.ones((h, w), dtype=bool)
+                mask[:4, :] = mask[-4:, :] = mask[:, :4] = mask[:, -4:] = False
+                mask[:, (w // 2 - 4):(w // 2 + 4)] = False
+                chroma_err = np.abs(rgb[:, :, 0] - rgb[:, :, 1]) + np.abs(rgb[:, :, 2] - rgb[:, :, 1])
+                return float(chroma_err[mask].mean())
+
+            err_bilinear = render_mode("bilinear")
+            err_ha = render_mode("ha")
+            # Hamilton-Adams directional color-difference interpolation dramatically reduces false-color fringing!
+            self.assertGreater(err_bilinear, 0.03)
+            self.assertLess(err_ha, err_bilinear * 0.35)
+
+    def test_flat_field_gain_map_calibration_and_render(self):
+        """Verify `gpr_cam.py calibrate flat-field` packs DNG OpcodeList2 GainMap (tag 51009) and flattens vignette."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 128, 96, 12
+            yy, xx = np.mgrid[0:h, 0:w]
+            ny = (yy - (h - 1) * 0.5) / ((h - 1) * 0.5)
+            nx = (xx - (w - 1) * 0.5) / ((w - 1) * 0.5)
+            r2 = (nx * nx + ny * ny) / 2.0  # 0 at center, 1 at corners
+            falloff = 1.0 - 0.45 * r2       # corners drop to 0.55x of center signal!
+            raw_arr = np.clip(np.round(256.0 + 2200.0 * falloff), 0, 4095).astype(np.uint16)
+            raw_path = root / "vignette.raw"
+            raw_arr.tofile(raw_path)
+
+            base_meta = metadata(width=w, height=h, bits=bits, cfa="BGGR")
+            base_meta_path = root / "base_cal.json"
+            base_meta_path.write_text(json.dumps(base_meta))
+
+            ff_clip = root / "flat_field.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_path), "--source-metadata", str(base_meta_path),
+                "--output", str(ff_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+
+            # Verify both standalone report and --base-metadata patching
+            standalone_res = subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "flat-field",
+                str(ff_clip), "--grid-rows", "12", "--grid-cols", "16",
+                "--decoder-bin", str(args.decoder),
+            ], check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(standalone_res.stdout)["schema"], "gpr.flat_field_gain_map.v1")
+
+            patched_meta_path = root / "shaded_cal.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "flat-field",
+                str(ff_clip), "--grid-rows", "12", "--grid-cols", "16",
+                "--base-metadata", str(base_meta_path),
+                "--output", str(patched_meta_path),
+                "--decoder-bin", str(args.decoder),
+            ], check=True, capture_output=True, text=True)
+
+            patched_meta = json.loads(patched_meta_path.read_text())
+            self.assertIn(51009, {t["code"] for t in patched_meta["image"]})
+            parsed_maps = gpr_cam._parse_dng_gain_maps(patched_meta)
+            self.assertEqual(len(parsed_maps), 4)
+
+            shaded_clip = root / "shaded_shot.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_path), "--source-metadata", str(patched_meta_path),
+                "--output", str(shaded_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "1", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+
+            def inv_rec709(v):
+                return np.where(v < 0.081, v / 4.5, np.power((v + 0.099) / 1.099, 1.0 / 0.45))
+
+            def measure_corner_to_center(with_gainmap: bool):
+                spec_lines = [
+                    "LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0",
+                    "FRAME 256.0 4095.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0",
+                ]
+                if with_gainmap:
+                    for ph, gr, gc, gvals in parsed_maps:
+                        spec_lines.insert(1, f"GAINMAP {ph} {gr} {gc} " + " ".join(f"{x:.6f}" for x in gvals))
+                sp = root / f"spec_{int(with_gainmap)}.txt"
+                sp.write_text("\n".join(spec_lines) + "\n")
+                out_raw = root / f"vig_{int(with_gainmap)}.rgb48"
+                subprocess.run([
+                    str(args.render_pipe), "--clip", str(shaded_clip),
+                    "--spec", str(sp), "--demosaic", "ha",
+                    "--output-raw", str(out_raw),
+                ], check=True, capture_output=True)
+                rgb = np.fromfile(out_raw, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+                lin_g = inv_rec709(rgb[:, :, 1])
+                center = float(lin_g[h // 2 - 4:h // 2 + 4, w // 2 - 4:w // 2 + 4].mean())
+                corners = float(np.mean([
+                    lin_g[2:8, 2:8].mean(), lin_g[2:8, -8:-2].mean(),
+                    lin_g[-8:-2, 2:8].mean(), lin_g[-8:-2, -8:-2].mean(),
+                ]))
+                return corners / center
+
+            ratio_unshaded = measure_corner_to_center(False)
+            ratio_shaded = measure_corner_to_center(True)
+            self.assertLess(ratio_unshaded, 0.65)
+            self.assertAlmostEqual(ratio_shaded, 1.0, delta=0.03)
 
 
 if __name__ == "__main__":

@@ -67,7 +67,8 @@ int gpr_gvid_write_header_codec(uint8_t out[64], const gpr_gvid_config *cfg,
                                 const char codec[4],
                                 const void *metadata, size_t size) {
     if (!out || !cfg || !codec || !metadata_valid(metadata, size) || !cfg->width || !cfg->height ||
-        (memcmp(codec, "VC5\0", 4) && memcmp(codec, "BL01", 4) && memcmp(codec, "AN01", 4)) ||
+        (memcmp(codec, "VC5\0", 4) && memcmp(codec, "BL01", 4) &&
+         memcmp(codec, "AN01", 4) && memcmp(codec, "AN02", 4)) ||
         cfg->width > GPR_GVID_MAX_DIMENSION || cfg->height > GPR_GVID_MAX_DIMENSION ||
         (uint64_t)cfg->width*cfg->height > GPR_GVID_MAX_PIXELS || cfg->width % 2 || cfg->height % 2 ||
         !cfg->fps_num || !cfg->fps_den || cfg->fps_num > 240000 || cfg->fps_den > 10000 ||

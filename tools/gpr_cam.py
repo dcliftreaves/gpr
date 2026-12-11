@@ -292,6 +292,43 @@ def _extract_frame_cal_from_rmeta(rmeta: dict, sample_bits: int, d50_xyz, xyz_d5
     return black, white, wb, m
 
 
+def _parse_dng_gain_maps(rmeta: dict):
+    """Extract DNG 1.4 OpcodeList2 (tag 51009) GainMap (opcode 9) records as (phase, rows, cols, gains)."""
+    if not isinstance(rmeta, dict):
+        return []
+    tags = {t["code"]: t for t in rmeta.get("image", [])}
+    if 51009 not in tags:
+        return []
+    data = raw_media.unpack_record(tags[51009])
+    if len(data) < 4:
+        return []
+    (count,) = struct.unpack_from(">I", data, 0)
+    pos = 4
+    maps = []
+    for _ in range(count):
+        if pos + 16 > len(data):
+            break
+        op_id, _ver, _flags, size = struct.unpack_from(">4I", data, pos)
+        pos += 16
+        if pos + size > len(data):
+            break
+        body = data[pos:pos + size]
+        pos += size
+        if op_id != 9 or len(body) < 76:
+            continue
+        top, left, _bot, _right, _plane, _planes, rp, cp = struct.unpack_from(">8I", body, 0)
+        rows, cols, _dv, _dh, _ov, _oh, mplanes = struct.unpack_from(">2I4dI", body, 32)
+        n_floats = rows * cols * mplanes
+        if rows < 2 or cols < 2 or mplanes < 1 or len(body) < 76 + 4 * n_floats:
+            continue
+        vals = struct.unpack_from(f">{n_floats}f", body, 76)
+        if mplanes > 1:
+            vals = vals[0::mplanes]
+        phase = -1 if (rp == 1 and cp == 1) else ((top & 1) * 2 + (left & 1))
+        maps.append((phase, rows, cols, vals))
+    return maps
+
+
 def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool):
     import numpy as np
     d50_xyz = np.array([0.96422, 1.00000, 0.82521], dtype=np.float64)
@@ -302,6 +339,7 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
     ], dtype=np.float64)
 
     cals = []
+    gain_maps = _parse_dng_gain_maps(ext_meta) if ext_meta else []
     with clip_path.open("rb") as f:
         hdr = stock_video.read_header(f)
         bits = hdr["sample_bits"]
@@ -323,6 +361,8 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
             if isinstance(hdr.get("metadata"), dict):
                 hm = hdr["metadata"]
                 clip_rmeta = hm if hm.get("schema") == raw_media.SCHEMA else hm.get("raw_metadata")
+            if not gain_maps and clip_rmeta:
+                gain_maps = _parse_dng_gain_maps(clip_rmeta)
             while True:
                 rec = f.read(48)
                 if len(rec) < 48 or rec[:4] == b"END3":
@@ -349,8 +389,10 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
                         rmeta = fmeta if fmeta.get("schema") == raw_media.SCHEMA else fmeta.get("raw_metadata")
                     if rmeta is None:
                         rmeta = clip_rmeta
+                    if not gain_maps and rmeta:
+                        gain_maps = _parse_dng_gain_maps(rmeta)
                     cals.append(_extract_frame_cal_from_rmeta(rmeta, bits, d50_xyz, xyz_d50_to_rec709))
-    return hdr, cals
+    return hdr, cals, gain_maps
 
 
 def cmd_render(args):
@@ -363,7 +405,7 @@ def cmd_render(args):
 
     t0 = time.monotonic()
     ext_meta = stock_video.decode_metadata(args.metadata_file.read_bytes()) if args.metadata_file else None
-    hdr, cals = _scan_clip_frame_calibrations(args.clip, ext_meta, args.recover)
+    hdr, cals, gain_maps = _scan_clip_frame_calibrations(args.clip, ext_meta, args.recover)
     if not cals:
         raise RuntimeError("No readable frames in clip")
     fps = max(1, round(hdr["fps_num"] / hdr["fps_den"]))
@@ -391,6 +433,10 @@ def cmd_render(args):
             f"{cdl['saturation']:.6f} {float(look.get('highlight_knee', 0.0)):.6f} "
             f"{g_sigma:.6f} {g_seed}\n"
         )
+        if not args.no_shading:
+            for phase, rows, cols, vals in gain_maps:
+                v_str = " ".join(f"{float(v):.6f}" for v in vals)
+                sf.write(f"GAINMAP {phase} {rows} {cols} {v_str}\n")
         for black, white, wb, m in cals:
             m_flat = " ".join(f"{float(v):.7f}" for v in m.reshape(-1))
             sf.write(f"FRAME {black:.4f} {white:.4f} {float(wb[0]):.6f} {float(wb[1]):.6f} {float(wb[2]):.6f} {m_flat}\n")
@@ -400,6 +446,8 @@ def cmd_render(args):
             str(render_pipe),
             "--clip", str(args.clip),
             "--spec", str(spec_file),
+            "--demosaic", str(args.demosaic),
+            "--dpc", "off" if args.no_dpc else "on",
             "--threads", str(args.threads),
         ]
         if args.recover:
@@ -450,6 +498,9 @@ def cmd_render(args):
     print(json.dumps({
         "schema": "gpr.cam_render.v1",
         "engine": "gpr_render_pipe_cpp",
+        "demosaic": args.demosaic,
+        "defect_pixel_correction": not args.no_dpc,
+        "gain_map_planes": len(gain_maps) if not args.no_shading else 0,
         "clip": str(args.clip),
         "output": str(args.output),
         "codec": hdr["codec"],
@@ -467,6 +518,8 @@ def cmd_render(args):
 def cmd_calibrate(args):
     if args.cal_cmd == "imx477-profile":
         gpr_calibrate_sensor.cmd_imx477_default(args)
+    elif args.cal_cmd == "flat-field":
+        gpr_calibrate_sensor.cmd_flat_field(args)
     else:
         gpr_calibrate_sensor.cmd_analyze(args)
 
@@ -477,7 +530,7 @@ def main():
 
     r = sub.add_parser("record", help="Record a single-file .gvid clip (libcamera or RAW fixture)")
     r.add_argument("--output", type=Path, required=True)
-    r.add_argument("--codec", choices=("vc5", "an01", "bl01"), default="an01")
+    r.add_argument("--codec", choices=("vc5", "an01", "an02", "bl01"), default="an01")
     r.add_argument("--quality", type=int, choices=range(6), default=3)
     r.add_argument("--frames", type=int, default=120)
     r.add_argument("--warmup-frames", type=int, default=15)
@@ -505,7 +558,7 @@ def main():
     lv = sub.add_parser("live", help="Launch live browser cinema viewfinder (focus peaking, zebras, multi-take REC)")
     lv.add_argument("--out-dir", type=Path, required=True, help="Directory where recorded takes will be saved")
     lv.add_argument("--port", type=int, default=8080, help="HTTP port for browser HUD (default 8080)")
-    lv.add_argument("--codec", choices=("vc5", "an01", "bl01"), default="an01")
+    lv.add_argument("--codec", choices=("vc5", "an01", "an02", "bl01"), default="an01")
     lv.add_argument("--quality", type=int, choices=range(6), default=3)
     lv.add_argument("--fps", type=int, default=24)
     lv.add_argument("--queue", type=int, default=12)
@@ -555,12 +608,16 @@ def main():
     ren.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON (overrides embedded clip look)")
     ren.add_argument("--metadata-file", type=Path)
     ren.add_argument("--audio", type=Path, help="Optional WAV audio file (auto-detected if <clip>.wav exists)")
+    ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
+                     help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
+    ren.add_argument("--no-dpc", action="store_true", help="Disable Bayer hot/dead defect-pixel suppression")
+    ren.add_argument("--no-shading", action="store_true", help="Disable DNG OpcodeList2 GainMap lens-shading")
     ren.add_argument("--threads", type=int, default=4)
     ren.add_argument("--recover", action="store_true")
     ren.add_argument("--render-pipe-bin", type=Path)
     ren.add_argument("--decoder-bin", type=Path)
 
-    cal = sub.add_parser("calibrate", help="Fit sensor Poisson-Gaussian PTC noise curve from BL01 clips")
+    cal = sub.add_parser("calibrate", help="Fit sensor PTC noise curve or flat-field GainMap from BL01 clips")
     csub = cal.add_subparsers(dest="cal_cmd", required=True)
     ca = csub.add_parser("analyze")
     ca.add_argument("clip", nargs="+")
@@ -572,6 +629,14 @@ def main():
     ca.add_argument("--output", type=Path)
     cd = csub.add_parser("imx477-profile")
     cd.add_argument("--output", type=Path)
+    cff = csub.add_parser("flat-field")
+    cff.add_argument("clip", type=Path)
+    cff.add_argument("--black-level", type=float, default=256.0)
+    cff.add_argument("--grid-rows", type=int, default=16)
+    cff.add_argument("--grid-cols", type=int, default=16)
+    cff.add_argument("--base-metadata", type=Path)
+    cff.add_argument("--decoder-bin", type=Path)
+    cff.add_argument("--output", type=Path)
 
     args = p.parse_args()
     {

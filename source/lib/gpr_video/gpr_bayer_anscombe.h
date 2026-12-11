@@ -51,6 +51,26 @@ int gpr_bayer_anscombe_decode(const uint8_t *in, size_t in_size,
                               uint16_t *out_pixels, uint32_t expected_width,
                               uint32_t expected_height, uint32_t expected_sample_bits);
 
+/* Wavelet + Generalized Anscombe photon-calibrated Bayer codec (GVID FourCC "AN02").
+ *
+ * Combines the calibrated Generalized Anscombe variance-stabilizing transform with a
+ * 4-thread parallel 3-level reversible 5/3 LeGall lifting wavelet, subband-noise-calibrated
+ * dead-zone quantization, Zero-Run-Length + Adaptive Golomb-Rice entropy coding, and
+ * Makitalo-Foi variance-compensated unbiased inverse Anscombe reconstruction (~1.3-1.9 bps).
+ */
+#define GPR_BAYER_AN02_MAGIC "AN02"
+#define GPR_BAYER_AN02_HEADER_BYTES 64
+
+size_t gpr_bayer_an02_max_bytes(uint32_t width, uint32_t height, uint32_t sample_bits);
+
+int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
+                          uint32_t sample_bits, const gpr_anscombe_params *params,
+                          uint8_t *out, size_t out_capacity, size_t *out_size);
+
+int gpr_bayer_an02_decode(const uint8_t *in, size_t in_size,
+                          uint16_t *out_pixels, uint32_t expected_width,
+                          uint32_t expected_height, uint32_t expected_sample_bits);
+
 #ifdef __cplusplus
 }
 #endif

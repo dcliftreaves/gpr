@@ -9,18 +9,21 @@ a portable gpr.sensor_noise.v1 JSON profile (used by AN01 and DNG NoiseProfile t
 import argparse
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
+import raw_media
 import stock_video
 
 SCHEMA = "gpr.sensor_noise.v1"
 
 
 def extract_dng_frames(clip_path: Path, decoder_bin: Path):
+    import numpy as np
     import tifffile
     with tempfile.TemporaryDirectory() as td:
         out_dir = Path(td) / "dngs"
@@ -173,6 +176,95 @@ def cmd_analyze(args):
     print(text, end="")
 
 
+def pack_dng_gain_map_opcode_list(phase_grids, width: int, height: int) -> bytes:
+    """Pack 1 (all-plane) or 4 (per-CFA-phase) 2D float GainMap grids into DNG 1.4 OpcodeList2 bytes."""
+    records = []
+    if len(phase_grids) == 1:
+        g = phase_grids[0]
+        rows, cols = len(g), len(g[0])
+        dv = 1.0 / max(1, rows - 1)
+        dh = 1.0 / max(1, cols - 1)
+        area = struct.pack(">8I", 0, 0, height, width, 0, 1, 1, 1)
+        flat = [float(v) for row in g for v in row]
+        grid = struct.pack(f">2I4dI{len(flat)}f", rows, cols, dv, dh, 0.0, 0.0, 1, *flat)
+        body = area + grid
+        records.append(struct.pack(">4I", 9, 0x01040000, 0, len(body)) + body)
+    elif len(phase_grids) == 4:
+        for phase, g in enumerate(phase_grids):
+            sy, sx = phase // 2, phase % 2
+            rows, cols = len(g), len(g[0])
+            dv = 1.0 / max(1, rows - 1)
+            dh = 1.0 / max(1, cols - 1)
+            area = struct.pack(">8I", sy, sx, height, width, 0, 1, 2, 2)
+            flat = [float(v) for row in g for v in row]
+            grid = struct.pack(f">2I4dI{len(flat)}f", rows, cols, dv, dh, 0.0, 0.0, 1, *flat)
+            body = area + grid
+            records.append(struct.pack(">4I", 9, 0x01040000, 0, len(body)) + body)
+    else:
+        raise ValueError("phase_grids must contain 1 or 4 2D gain grids")
+    return struct.pack(">I", len(records)) + b"".join(records)
+
+
+def compute_flat_field_gain_maps(frames, black_level: float, grid_rows: int = 16, grid_cols: int = 16):
+    """Compute 4 center-normalized CFA-phase GainMap grids from static flat-field Bayer frames."""
+    import numpy as np
+    avg = np.mean(np.stack(frames, axis=0), axis=0)
+    sig = np.maximum(1.0, avg - float(black_level))
+    h, w = sig.shape
+    phase_grids = []
+    for phase in range(4):
+        sy, sx = phase // 2, phase % 2
+        sub = sig[sy::2, sx::2]
+        sh, sw = sub.shape
+        grid = np.ones((grid_rows, grid_cols), dtype=np.float64)
+        ry = max(1, sh // (4 * max(1, grid_rows - 1)))
+        rx = max(1, sw // (4 * max(1, grid_cols - 1)))
+        for r in range(grid_rows):
+            yc = int(round(r * (sh - 1) / max(1, grid_rows - 1)))
+            y0, y1 = max(0, yc - ry), min(sh, yc + ry + 1)
+            for c in range(grid_cols):
+                xc = int(round(c * (sw - 1) / max(1, grid_cols - 1)))
+                x0, x1 = max(0, xc - rx), min(sw, xc + rx + 1)
+                grid[r, c] = float(np.median(sub[y0:y1, x0:x1]))
+        cr0, cr1 = max(0, grid_rows // 2 - 1), min(grid_rows, grid_rows // 2 + 1)
+        cc0, cc1 = max(0, grid_cols // 2 - 1), min(grid_cols, grid_cols // 2 + 1)
+        center_ref = float(np.mean(grid[cr0:cr1, cc0:cc1]))
+        gains = np.clip(center_ref / np.maximum(1.0, grid), 0.25, 8.0)
+        phase_grids.append([[round(float(gains[r, c]), 6) for c in range(grid_cols)] for r in range(grid_rows)])
+    return phase_grids
+
+
+def cmd_flat_field(args):
+    from gpr_cam import find_binary
+    decoder = find_binary("stock_video", args.decoder_bin)
+    frames = extract_dng_frames(args.clip, decoder)
+    h, w = frames[0].shape
+    grids = compute_flat_field_gain_maps(frames, args.black_level, args.grid_rows, args.grid_cols)
+    op_bytes = pack_dng_gain_map_opcode_list(grids, w, h)
+
+    if args.base_metadata:
+        meta = json.loads(args.base_metadata.read_text())
+        meta["image"] = [t for t in meta["image"] if t["code"] != 51009] + [
+            raw_media.record(51009, 7, len(op_bytes), op_bytes)
+        ]
+        raw_media.validate(meta)
+        out_obj = meta
+    else:
+        out_obj = {
+            "schema": "gpr.flat_field_gain_map.v1",
+            "width": w,
+            "height": h,
+            "grid_rows": args.grid_rows,
+            "grid_cols": args.grid_cols,
+            "phase_gain_maps": grids,
+            "dng_tag_51009": raw_media.record(51009, 7, len(op_bytes), op_bytes),
+        }
+    text = json.dumps(out_obj, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(text)
+    print(text, end="")
+
+
 def cmd_imx477_default(args):
     text = json.dumps(imx477_reference_profile(), indent=2) + "\n"
     if args.output:
@@ -196,8 +288,17 @@ def main():
     d = sub.add_parser("imx477-profile", help="Emit the empirically measured Sony IMX477 12-bit noise profile")
     d.add_argument("--output", type=Path)
 
+    ff = sub.add_parser("flat-field", help="Compute 4-plane DNG OpcodeList2 GainMap from a uniform BL01 flat-field clip")
+    ff.add_argument("clip", type=Path)
+    ff.add_argument("--black-level", type=float, default=256.0)
+    ff.add_argument("--grid-rows", type=int, default=16)
+    ff.add_argument("--grid-cols", type=int, default=16)
+    ff.add_argument("--base-metadata", type=Path, help="Optional gpr.raw_metadata.v1 JSON to inject tag 51009 into")
+    ff.add_argument("--decoder-bin", type=Path)
+    ff.add_argument("--output", type=Path)
+
     args = p.parse_args()
-    {"analyze": cmd_analyze, "imx477-profile": cmd_imx477_default}[args.cmd](args)
+    {"analyze": cmd_analyze, "imx477-profile": cmd_imx477_default, "flat-field": cmd_flat_field}[args.cmd](args)
 
 
 if __name__ == "__main__":
