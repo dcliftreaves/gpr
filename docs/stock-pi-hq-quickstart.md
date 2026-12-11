@@ -41,8 +41,10 @@ Use an SSD (e.g. USB-3 or NVMe at `/mnt/ssd`) for sustained `BL01`/`AN01` captur
 
 ```sh
 # 1. Launch the live phone/browser Cinema Monitor HUD (http://<pi-ip>:8080/)
-#    Includes focus peaking, peak-hold focus meter, highlight zebras, RGB histogram,
-#    live 180-deg shutter / ISO / AWB lock / codec selector (AN02, AN01, BL01, VC-5), and REC / STOP:
+#    Includes 1:1 sensor FOCUS ZOOM, focus peaking, peak-hold focus meter, highlight zebras, RGB histogram,
+#    Cinema Shutter-Angle presets (180°, 172.8° 50Hz, 144° 60Hz, 90°, 360°), Highlight-Safe ETTR (-0.7 EV),
+#    ISO / AWB lock / codec selector (AN02, AN01, BL01, VC-5), Recorded Takes HTTP downloader, and REC / STOP.
+#    (Auto-loads <out-dir>/imx477_16mm_profile.json if present, or pass --camera-profile explicitly.)
 python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080 --codec an02
 
 # Or record a headless clip directly (with optional synced ALSA WAV audio sidecar):
@@ -62,19 +64,33 @@ python3 tools/gpr_cam.py inspect /mnt/ssd/shot_an02.gvid
 # 3. Recover all verified complete frames if power was cut mid-shot
 python3 tools/gpr_cam.py recover /mnt/ssd/powercut.gvid /mnt/ssd/recovered.gvid
 
-# 4. Mount instantly (~120 ms, zero disk extraction, zero macFUSE) as a virtual CinemaDNG folder
-python3 tools/gpr_cam.py mount /mnt/ssd/shot_an02.gvid /tmp/shot_cinemadng
+# 4. Mount a single clip OR an entire SSD/card of .gvid (+ .wav) takes instantly (~120 ms, zero disk extraction,
+#    zero macFUSE) as DaVinci-Resolve-ready virtual CinemaDNG subfolders with pts_ns CFR drop-padding
+#    (On macOS Finder, you can also double-click tools/Mount_GVID_Takes.command):
+python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 # Or unpack standalone DNG files to disk:
 python3 tools/gpr_cam.py export /mnt/ssd/shot_an02.gvid --out-dir /mnt/ssd/shot_dng
 
 # 5. Stream-render a calibrated Rec.709 ProRes 422 HQ .mov via C++ gpr_render_pipe
-#    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + DNG GainMap shading;
+#    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + Dual-Illuminant DNG color + GainMap shading;
 #     ~36–56 fps on Apple Silicon Mac, ~3.1–4.3 fps on Pi 5, zero temporary TIFF writes)
 python3 tools/gpr_cam.py render /mnt/ssd/shot_an02.gvid --output /mnt/ssd/shot_prores.mov --demosaic ha
 
-# 6. Optional: calibrate a custom sensor's PTC noise curve or per-lens flat-field DNG GainMap
-python3 tools/gpr_cam.py calibrate imx477-profile
-python3 tools/gpr_cam.py calibrate flat-field /mnt/ssd/flat_bl01.gvid --output lens_gainmap.json
+# 6. Full Sensor + C-Mount Lens DNG 1.4 Physical Calibration Suite:
+#    - dark-frame:      4-phase BlackLevel (50714), temporal read_sigma, DSNU, and OpcodeList1 FixBadPixelsList (51008)
+#    - flat-field:      4-CFA-phase (B, Gb, Gr, R) 16x16 OpcodeList2 GainMap (51009) for color shading & vignetting
+#    - color-chart:     Dual-Illuminant (StdA 2856K + D65 6504K) ColorMatrix1/2 (50721/50722) & ForwardMatrix1/2 (50964/50965)
+#    - lens-geometry:   Sub-pixel checkerboard distortion & lateral chromatic aberration OpcodeList3 WarpRectilinear (51022)
+#    - compile-profile: Bundles all DNG tags + PTC noise model into a single live camera profile JSON
+python3 tools/gpr_cam.py calibrate dark-frame /mnt/ssd/dark_iso100.gvid --high-gain-clip /mnt/ssd/dark_iso1600.gvid --output dark.json
+python3 tools/gpr_cam.py calibrate flat-field /mnt/ssd/flat_bl01.gvid --output flat.json
+python3 tools/gpr_cam.py calibrate color-chart --d65-clip /mnt/ssd/cc_d65.gvid --tungsten-clip /mnt/ssd/cc_2856k.gvid --output color.json
+python3 tools/gpr_cam.py calibrate lens-geometry /mnt/ssd/checkerboard.gvid --output geom.json
+python3 tools/gpr_cam.py calibrate imx477-profile --output noise.json
+python3 tools/gpr_cam.py calibrate compile-profile \
+  --name "Sony IMX477 + Official 16mm f/1.4 C-Mount" \
+  --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --noise noise.json \
+  --output /mnt/ssd/takes/imx477_16mm_profile.json
 ```
 
 ### Measured Live Pi 5 + IMX477 Throughput (0 Overruns Across Verified Modes)
