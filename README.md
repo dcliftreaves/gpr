@@ -13,31 +13,39 @@
    - **Channel-Selective Highlight Reconstruction** (eliminates magenta/pink clipped highlights while preserving sunlit foliage & sky hues),
    - **Soft-Knee Filmic Shoulder (`+6 stops` smooth roll-off)** or **ARRI LogC3 EI 800** (`--transfer filmic|logc|rec709`),
    - **Full DNG 1.4 Physical Calibration** (dark/defect healing, tilt-immune radial shading, dual-illuminant ColorChecker matrices, lateral CA `WarpRectilinear`, 5-frame DNG `NoiseProfile` Bayer temporal Wiener denoising, and spatially-varying 9-zone PSF deconvolution).
-3. **Other Priorities — Optional Pro Apple Cinema Monitoring:**
-   Use the high-brightness P3 OLED/Retina screen you already own (iPhone, iPad, or Mac) as a professional cinema monitor — either **zero-install via iPhone Safari (*Add to Home Screen* full-screen PWA on `:8080`)** or with our native Universal SwiftUI app ([`apps/GprCinemaMonitor/`](apps/GprCinemaMonitor/Package.swift)) featuring `1:1` RAW focus zoom, `5-ZONE` corner tilt balance, ARRI/SmallHD False Color, Luma Waveform / RGB Histogram, and Filmic/LogC viewing LUTs.
+3. **Other Priorities — Cross-Platform 24 fps Cinema Monitoring (Apple, Android & Browser PWA):**
+   Use the bright OLED/Retina screen you already own — **iPhone, iPad, Mac, Android phone, or any Windows/Linux browser** — as a Blackmagic-inspired 24 fps cinema monitor with zero-config discovery, 6 built-in Fuji/Cinema Film Packs (`gpr.look.v1` embedded non-destructively into `.gvid`), **1-tap 12-bit RAW `ETTR` lock**, `OPEN GATE` & cinema aspect guides (`2.39:1`, `1.85:1`, `16:9`, `4:3`, `9:16`) + Thirds/Crosshair, `1:1` RAW focus zoom, `5-ZONE` corner tilt balance, and **5 live scopes** (zero-cost `2D` default → `HIST` → 3D phosphor `WAVE` → 3D `PARADE` → `VEC`):
+   - **Zero-Install Web PWA (Android, Windows, Linux, iOS):** Open `http://gpr-pi.local:8080` in Chrome/Edge/Safari and tap *Add to Home Screen*.
+   - **Native Apple App (macOS, iOS, iPadOS):** [`apps/GprCinemaMonitor/`](apps/GprCinemaMonitor/README.md) (`GprCinemaMonitor.xcodeproj` + SwiftPM + `.cube` 3D LUT GPU engine).
+   - **Native Android App (Kotlin + Jetpack Compose):** [`apps/GprCinemaMonitorAndroid/`](apps/GprCinemaMonitorAndroid/README.md) (`app-debug.apk` on GitHub Releases).
+
+![GPR Cinema Monitor running live on iPhone](docs/assets/monitor_ios_landscape.png)
 
 ---
 
 ## Try It Right Now on Footage You Already Captured Today
 
-Already have a folder of **CinePi / CinemaDNG `.dng` files** on your drive? Run these commands to see how much smaller and cleaner your existing footage becomes — **without touching your camera first**:
+Already have a folder of **CinePi / CinemaDNG `.dng` files** on your drive? Run these commands on **Windows, macOS, or Linux** to see how much smaller and cleaner your existing footage becomes — **without touching your camera first** (built-in zero-dependency C++ LJ92 decoder handles CinePi's compressed DNGs out of the box):
 
 ```sh
-# 0. Build the SDK & CLI (macOS or Linux / Raspberry Pi 5)
+# 0. Build the SDK & CLI (Windows MSVC, macOS, or Linux / Raspberry Pi 5)
 cmake --preset raw-video-sdk
-cmake --build --preset raw-video-sdk -j4
+cmake --build --preset raw-video-sdk --config Release -j4
 
 # 1. Pack an existing CinemaDNG folder into ONE calibrated, crash-proof .gvid file
-#    (auto-estimates your sensor's noise floor and clamps CinePi liblj92 wrap artifacts)
+#    (Windows users can also drag-and-drop the folder onto tools/Ingest_CinemaDNG_to_GVID.bat)
 python3 tools/gpr_cam.py ingest /path/to/CINEPI_CLIP_FOLDER \
   --output clip_an02.gvid --codec an02 --step-sigma 0.75
 
-# 2. Mount the .gvid instantly as zero-copy Virtual CinemaDNG for DaVinci Resolve (no disk extraction!)
-python3 tools/gpr_cam.py mount clip_an02.gvid /tmp/Resolve_Reel --cfr-sync
-
-# 3. Or render a calibrated, soft-knee Filmic (or ARRI LogC3) ProRes 422 HQ master directly
-python3 tools/gpr_cam.py render clip_an02.gvid --output clip_filmic.mov --transfer filmic
+# 2. Render a calibrated Filmic (or ARRI LogC3) 10-bit master directly for DaVinci Resolve / Kdenlive
+#    (Auto-uses Apple Silicon VideoToolbox ProRes on macOS; use --encoder dnxhr for Windows/Linux Resolve & Kdenlive,
+#     or drag-and-drop any .gvid onto tools/Convert_GVID_to_Edit.bat on Windows!)
+python3 tools/gpr_cam.py render clip_an02.gvid --output clip_filmic.mov
+python3 tools/gpr_cam.py render clip_an02.gvid --output clip_dnxhr.mov  --encoder dnxhr
 python3 tools/gpr_cam.py render clip_an02.gvid --output clip_logc.mov   --transfer logc
+
+# 3. Or mount the .gvid instantly as zero-copy Virtual CinemaDNG on macOS/Linux (no disk extraction!)
+python3 tools/gpr_cam.py mount clip_an02.gvid /tmp/Resolve_Reel --cfr-sync
 ```
 
 ### Measured Results on Official CinePi 4K Footage (`3872×2180`, 24 fps)
