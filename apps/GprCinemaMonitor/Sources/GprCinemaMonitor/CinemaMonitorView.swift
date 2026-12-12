@@ -10,6 +10,8 @@ private enum ActiveDrawer: Equatable {
     case fps
     case shutter
     case iso
+    case wb
+    case lens
     case codec
     case filmPack
     case guides
@@ -41,9 +43,12 @@ public struct CinemaMonitorView: View {
     @ObservedObject var cam: CameraConnection
     @State private var activeDrawer: ActiveDrawer = .none
     @State private var aspectGuide: AspectGuide = .scope239
+    @State private var showThirds: Bool = false
+    @State private var showCrosshair: Bool = false
     @State private var showCleanFeed: Bool = false
     @State private var showFiveZones: Bool = false
-    @State private var showWaveform: Bool = true
+    @State private var scopeMode: ScopeMode = .waveform
+    @State private var expandScope: Bool = false
     @State private var showTakesSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showCubeImporter: Bool = false
@@ -378,14 +383,21 @@ public struct CinemaMonitorView: View {
                     }
 
                     telemetryPill(
-                        label: cam.status?.awbLocked == true ? "WB LOCK" : "WB AUTO",
+                        label: cam.status?.awbLocked == true ? "WB MAN" : "WB AWB",
                         value: "\(cam.status?.colourTemperatureK ?? 5600)K",
                         accent: cam.status?.awbLocked == true ? .cyan : .white,
-                        active: false
+                        active: activeDrawer == .wb
                     ) {
-                        let next = (cam.status?.awbLocked ?? false) ? "0" : "1"
-                        cam.sendControl([("awb_lock", next)])
-                        showToast(next == "1" ? "White Balance Locked" : "Auto White Balance")
+                        toggleDrawer(.wb)
+                    }
+
+                    telemetryPill(
+                        label: (cam.status?.psfIntent ?? true) ? "LENS·PSF" : "LENS",
+                        value: cam.status?.lens ?? "16mm f/1.4",
+                        accent: .white,
+                        active: activeDrawer == .lens
+                    ) {
+                        toggleDrawer(.lens)
                     }
 
                     telemetryPill(
@@ -562,14 +574,16 @@ public struct CinemaMonitorView: View {
             }
 
         case .guides:
-            drawerShell(title: "CINEMA ASPECT-RATIO FRAME GUIDES") {
-                HStack(spacing: 8) {
+            drawerShell(title: "CINEMA ASPECT-RATIO GUIDES & COMPOSITION OVERLAYS") {
+                HStack(spacing: 7) {
                     ForEach(AspectGuide.allCases) { g in
                         pillChoice(g.rawValue, selected: aspectGuide == g) {
                             aspectGuide = g
-                            activeDrawer = .none
                         }
                     }
+                    Divider().frame(height: 18)
+                    pillChoice("3×3 THIRDS", selected: showThirds) { showThirds.toggle() }
+                    pillChoice("CROSSHAIR", selected: showCrosshair) { showCrosshair.toggle() }
                 }
             }
 
@@ -587,12 +601,79 @@ public struct CinemaMonitorView: View {
             }
 
         case .iso:
-            drawerShell(title: "ISO / ANALOGUE GAIN") {
-                HStack(spacing: 8) {
-                    ForEach([("AUTO", 0.0), ("100", 1.0), ("200", 2.0), ("400", 4.0), ("800", 8.0), ("1600", 16.0)], id: \.0) { lbl, g in
-                        pillChoice(lbl) {
-                            cam.sendControl([("gain", String(format: "%.1f", g))])
+            drawerShell(title: "ISO / ANALOGUE GAIN (1/3-STOP INCREMENTS)") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach([
+                            ("AUTO", 0.0), ("100", 1.0), ("160", 1.6), ("200", 2.0), ("320", 3.2),
+                            ("400", 4.0), ("640", 6.4), ("800", 8.0), ("1250", 12.5), ("1600", 16.0),
+                        ], id: \.0) { lbl, g in
+                            pillChoice(lbl) {
+                                cam.sendControl([("gain", String(format: "%.2f", g))])
+                                activeDrawer = .none
+                            }
+                        }
+                    }
+                }
+            }
+
+        case .wb:
+            drawerShell(title: "WHITE BALANCE (KELVIN PRESETS · NON-DESTRUCTIVE IN RAW)") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        pillChoice("AWB", selected: cam.status?.awbLocked == false) {
+                            cam.sendControl([("wb_k", "0")])
+                            showToast("Auto White Balance")
                             activeDrawer = .none
+                        }
+                        pillChoice("LOCK", selected: cam.status?.awbLocked == true) {
+                            cam.sendControl([("awb_lock", "1")])
+                            showToast("White Balance Locked")
+                            activeDrawer = .none
+                        }
+                        ForEach([
+                            ("2800K", 2800), ("3200K", 3200), ("4300K", 4300),
+                            ("5600K", 5600), ("6500K", 6500), ("7500K", 7500),
+                        ], id: \.1) { lbl, k in
+                            pillChoice(lbl) {
+                                cam.sendControl([("wb_k", "\(k)")])
+                                showToast("WB set to \(k)K")
+                                activeDrawer = .none
+                            }
+                        }
+                    }
+                }
+            }
+
+        case .lens:
+            let sensorName = cam.status?.sensorModel ?? "Sony IMX477 (12.3MP)"
+            let curLens = cam.status?.lens ?? "16mm f/1.4"
+            let curFstop = cam.status?.fstop ?? "1.4"
+            let psfOn = cam.status?.psfIntent ?? true
+            drawerShell(title: "LENS ANNOTATION & OPTICAL PSF INTENT  ·  SENSOR: \(sensorName.uppercased()) (READ-ONLY)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(["6mm f/1.2", "16mm f/1.4", "25mm f/1.4", "35mm f/1.6", "50mm f/1.8"], id: \.self) { l in
+                                pillChoice(l, selected: curLens == l) {
+                                    cam.sendControl([("lens", l)])
+                                    showToast("Lens tagged in .gvid: \(l)")
+                                }
+                            }
+                            pillChoice(psfOn ? "PSF DECONV: ON" : "PSF DECONV: OFF", selected: psfOn) {
+                                cam.sendControl([("psf", psfOn ? "0" : "1")])
+                                showToast(psfOn ? "PSF Deconvolution tag OFF" : "PSF Deconvolution tag ON")
+                            }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text("APERTURE TAG:")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.55))
+                        ForEach(["1.4", "2.0", "2.8", "4.0", "5.6", "8.0", "11"], id: \.self) { f in
+                            pillChoice("f/\(f)", selected: curFstop == f) {
+                                cam.sendControl([("fstop", f)])
+                            }
                         }
                     }
                 }
@@ -805,23 +886,31 @@ public struct CinemaMonitorView: View {
 
     private var bottomDock: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(showWaveform ? "WAVEFORM" : "RGB HIST")
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(scopeMode.rawValue)
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.75))
                     Spacer()
                     Text(String(format: "F %.1f", cam.status?.focusScore ?? 0))
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundStyle(.green)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { expandScope.toggle() }
+                    } label: {
+                        Image(systemName: expandScope ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
                 }
-                ScopeCanvasView(status: cam.status, showWaveform: showWaveform)
-                    .frame(width: 175, height: 54)
+                ScopeCanvasView(status: cam.status, mode: scopeMode, showLabels: expandScope)
+                    .frame(width: expandScope ? 340 : 195, height: expandScope ? 128 : 64)
+                    .onTapGesture { scopeMode = scopeMode.next }
             }
-            .padding(7)
-            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.14), lineWidth: 1))
-            .onTapGesture { showWaveform.toggle() }
+            .padding(8)
+            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.18), lineWidth: 1))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -891,9 +980,31 @@ public struct CinemaMonitorView: View {
                     if padX > 0.5 {
                         Color.black.opacity(0.62).frame(width: padX, height: guideH)
                     }
-                    Rectangle()
-                        .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
-                        .frame(width: guideW, height: guideH)
+                    ZStack {
+                        Rectangle()
+                            .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                        if showThirds {
+                            HStack(spacing: 0) {
+                                Spacer()
+                                Rectangle().fill(Color.white.opacity(0.24)).frame(width: 0.7)
+                                Spacer()
+                                Rectangle().fill(Color.white.opacity(0.24)).frame(width: 0.7)
+                                Spacer()
+                            }
+                            VStack(spacing: 0) {
+                                Spacer()
+                                Rectangle().fill(Color.white.opacity(0.24)).frame(height: 0.7)
+                                Spacer()
+                                Rectangle().fill(Color.white.opacity(0.24)).frame(height: 0.7)
+                                Spacer()
+                            }
+                        }
+                        if showCrosshair {
+                            Rectangle().fill(Color.white.opacity(0.6)).frame(width: 16, height: 1)
+                            Rectangle().fill(Color.white.opacity(0.6)).frame(width: 1, height: 16)
+                        }
+                    }
+                    .frame(width: guideW, height: guideH)
                     if padX > 0.5 {
                         Color.black.opacity(0.62).frame(width: padX, height: guideH)
                     }
@@ -946,6 +1057,21 @@ public struct CinemaMonitorView: View {
                 Spacer()
                 Button("DONE") { showSettingsSheet = false }
             }
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("DETECTED SENSOR HARDWARE (READ-ONLY)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(cam.status?.sensorModel ?? "Sony IMX477 (12.3MP)")
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                if let prof = cam.status?.calibratedProfile, !prof.isEmpty {
+                    Text("Calibrated Profile: \(prof)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {

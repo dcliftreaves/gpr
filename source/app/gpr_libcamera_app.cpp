@@ -952,7 +952,11 @@ struct MonitorState {
     std::atomic<uint32_t> target_fps{24};
     std::atomic<uint32_t> reconfig_width{0};
     std::atomic<uint32_t> reconfig_height{0};
+    std::atomic<int32_t> manual_wb_k{0}; /* 0 = AWB/Lock, >0 = manual Kelvin (2500..9000) */
+    std::atomic<bool> psf_intent{true};
     std::string active_look_id = "filmic";
+    std::string lens_name = "16mm f/1.4";
+    std::string lens_fstop = "1.4";
     std::atomic<bool> zebras{false};
     std::atomic<bool> awb_locked{false};
     std::atomic<bool> ettr_highlight_safe{false};
@@ -1592,11 +1596,14 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "gpr_libcamera_app: failed to create %s\n", path.c_str());
             return false;
         }
-        std::string look_id;
+        std::string look_id, lname, lfstop;
         {
             std::lock_guard<std::mutex> lk(mon.ctrl_mu);
             look_id = mon.active_look_id;
+            lname = mon.lens_name;
+            lfstop = mon.lens_fstop;
         }
+        bool psf_en = mon.psf_intent.load();
         auto build_look_json = [](const std::string &id) -> std::string {
             const char *name = "filmic-neutral";
             const char *slope = "[1.0,1.0,1.0]";
@@ -1625,7 +1632,9 @@ int main(int argc, char **argv) {
                     ",\"sample_bits\":" + std::to_string(output_sample_bits) +
                     ",\"width\":" + std::to_string(raw_width) +
                     ",\"height\":" + std::to_string(raw_height) +
-                    ",\"adapter\":\"gpr_libcamera_app\",\"look\":" + build_look_json(look_id) + "}";
+                    ",\"adapter\":\"gpr_libcamera_app\",\"lens\":{\"name\":\"" + lname +
+                    "\",\"fstop\":\"" + lfstop + "\",\"psf_deconvolve\":" + (psf_en ? "true" : "false") +
+                    "},\"look\":" + build_look_json(look_id) + "}";
         }
         const uint32_t cur_fps = std::max(1U, mon.target_fps.load());
         gpr_capture_config cap_cfg{};
@@ -1855,6 +1864,10 @@ int main(int argc, char **argv) {
                                 std::string lk_p = query_param(uri, "look");
                                 std::string fps_p = query_param(uri, "fps");
                                 std::string res_p = query_param(uri, "res");
+                                std::string wbk_p = query_param(uri, "wb_k");
+                                std::string lens_p = query_param(uri, "lens");
+                                std::string fst_p = query_param(uri, "fstop");
+                                std::string psf_p = query_param(uri, "psf");
                                 std::string zb = query_param(uri, "zebras");
                                 std::string aw = query_param(uri, "awb_lock");
                                 std::string et = query_param(uri, "ettr");
@@ -1873,6 +1886,26 @@ int main(int argc, char **argv) {
                                 if (!lk_p.empty()) {
                                     std::lock_guard<std::mutex> lk(mon.ctrl_mu);
                                     mon.active_look_id = lk_p;
+                                }
+                                if (!lens_p.empty()) {
+                                    std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                    mon.lens_name = lens_p;
+                                }
+                                if (!fst_p.empty()) {
+                                    std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                    mon.lens_fstop = fst_p;
+                                }
+                                if (!psf_p.empty()) mon.psf_intent.store(psf_p != "0" && psf_p != "off");
+                                if (!wbk_p.empty()) {
+                                    long wk = std::strtol(wbk_p.c_str(), nullptr, 10);
+                                    if (wk == 0) {
+                                        mon.manual_wb_k.store(0);
+                                        mon.awb_locked.store(false);
+                                    } else if (wk >= 2400 && wk <= 9000) {
+                                        mon.manual_wb_k.store((int32_t)wk);
+                                        mon.awb_locked.store(true);
+                                    }
+                                    mon.controls_dirty.store(true);
                                 }
                                 if (!fps_p.empty() && !mon.is_recording.load()) {
                                     unsigned long nf = std::strtoul(fps_p.c_str(), nullptr, 10);
@@ -1920,13 +1953,18 @@ int main(int argc, char **argv) {
                                 const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
                                 send_all(cfd, ok, std::strlen(ok));
                             } else if (uri.rfind("/status", 0) == 0) {
-                                std::string cstr, cname, lkstr;
+                                std::string cstr, cname, lkstr, lname, lfstop;
                                 {
                                     std::lock_guard<std::mutex> lk(mon.ctrl_mu);
                                     cstr = mon.codec_str;
                                     cname = mon.current_clip_name;
                                     lkstr = mon.active_look_id;
+                                    lname = mon.lens_name;
+                                    lfstop = mon.lens_fstop;
                                 }
+                                const char *sensor_label = (camera_id_str.find("imx477") != std::string::npos) ? "Sony IMX477 (12.3MP)"
+                                    : ((camera_id_str.find("imx585") != std::string::npos) ? "Sony IMX585 (STARVIS 2)"
+                                    : ((camera_id_str.find("imx708") != std::string::npos) ? "Sony IMX708" : "libcamera RAW"));
                                 const uint32_t live_fps = std::max(1U, mon.target_fps.load());
                                 uint64_t rec_f = 0, ovr_f = 0;
                                 {
@@ -1981,7 +2019,7 @@ int main(int argc, char **argv) {
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
                                     "\"focus_score\":%.2f,\"focus_zones\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"focus_balance\":%.3f,"
-                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"view_mode\":\"%s\",\"look\":\"%s\",\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
+                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"view_mode\":\"%s\",\"look\":\"%s\",\"lens\":\"%s\",\"fstop\":\"%s\",\"psf_intent\":%s,\"sensor_model\":\"%s\",\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
                                     "\"cinepi_redis\":%s,\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
@@ -1996,7 +2034,9 @@ int main(int argc, char **argv) {
                                     mon.peaking.load() ? "true" : "false",
                                     mon.false_color.load() ? "true" : "false",
                                     (mon.view_mode.load() == 0 ? "filmic" : (mon.view_mode.load() == 1 ? "logc" : "rec709")),
-                                    lkstr.c_str(),
+                                    lkstr.c_str(), lname.c_str(), lfstop.c_str(),
+                                    mon.psf_intent.load() ? "true" : "false",
+                                    sensor_label,
                                     mon.zebras.load() ? "true" : "false",
                                     mon.awb_locked.load() ? "true" : "false",
                                     mon.ettr_highlight_safe.load() ? "true" : "false",
@@ -2357,7 +2397,18 @@ int main(int argc, char **argv) {
                 if (sh_u > 0) request->controls().set(libcamera::controls::ExposureTime, (int32_t)sh_u);
                 if (gn_x100 > 0) request->controls().set(libcamera::controls::AnalogueGain, (float)gn_x100 / 100.0f);
             }
-            request->controls().set(libcamera::controls::AwbEnable, !mon.awb_locked.load());
+            int32_t wk = mon.manual_wb_k.load();
+            if (wk >= 2400 && wk <= 9000) {
+                request->controls().set(libcamera::controls::AwbEnable, false);
+                /* Calibrated IMX477 Kelvin -> (R_gain, B_gain) curve (2800K..7500K) */
+                float t = std::min(1.0f, std::max(0.0f, ((float)wk - 2800.0f) / (7500.0f - 2800.0f)));
+                float r_g = 1.95f + t * (3.65f - 1.95f);
+                float b_g = 2.45f + t * (1.28f - 2.45f);
+                request->controls().set(libcamera::controls::ColourGains,
+                                        libcamera::Span<const float, 2>({ r_g, b_g }));
+            } else {
+                request->controls().set(libcamera::controls::AwbEnable, !mon.awb_locked.load());
+            }
         }
         camera->queueRequest(request);
     });
