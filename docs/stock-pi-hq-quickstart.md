@@ -78,25 +78,32 @@ python3 tools/gpr_cam.py export /mnt/ssd/shot_an02.gvid --out-dir /mnt/ssd/shot_
 
 # 5. Stream-render a calibrated Rec.709 ProRes 422 HQ + synced PCM audio .mov via C++ gpr_render_pipe
 #    (Hamilton-Adams demosaic + Bayer defect healing + Dual-Illuminant DNG color + GainMap + OpcodeList3 lateral-CA
-#     + optional 5-frame DNG NoiseProfile 51041 Bayer temporal Wiener denoiser; auto-muxes <clip>.wav sidecars!)
-python3 tools/gpr_cam.py render /mnt/ssd/shot_an02.gvid --output /mnt/ssd/shot_prores.mov --demosaic ha --temporal-denoise 5f
+#     + optional 5-frame DNG NoiseProfile 51041 Bayer temporal Wiener denoiser
+#     + optional spatially-varying 9-zone damped Richardson-Lucy PSF deconvolution; auto-muxes <clip>.wav sidecars!)
+python3 tools/gpr_cam.py render /mnt/ssd/shot_an02.gvid --output /mnt/ssd/shot_prores.mov --demosaic ha --temporal-denoise 5f --psf /mnt/ssd/takes/imx477_16mm_profile.json
 
 # 6. Full Sensor + C-Mount Lens DNG 1.4 Physical Calibration Suite:
 #    - dark-frame:      4-phase BlackLevel (50714), temporal read_sigma, DSNU, and OpcodeList1 FixBadPixelsList (51008)
 #    - flat-field:      Tilt-immune radial 4-CFA-phase (B, Gb, Gr, R) 16x16 OpcodeList2 GainMap (51009) (--flat-mode radial)
 #    - color-chart:     Dual-Illuminant (StdA 2856K + D65 6504K) ColorMatrix1/2 (50721/50722) & ForwardMatrix1/2 (50964/50965)
 #    - lens-geometry:   Sub-pixel checkerboard distortion & lateral chromatic aberration OpcodeList3 WarpRectilinear (51022)
-#    - compile-profile: Bundles all DNG tags + PTC noise model into a single live camera profile JSON
+#    - psf:             Spatially-varying 3x3 zone 7x7 pinhole PSF kernels, FWHM, 2D FFT MTF50, astigmatism & R/G/B chromatic FWHM
+#    - compile-profile: Bundles all DNG tags + PTC noise model + 9-zone PSF into a single live camera profile JSON
 python3 tools/gpr_cam.py calibrate dark-frame /mnt/ssd/dark_iso100.gvid --high-gain-clip /mnt/ssd/dark_iso1600.gvid --output dark.json
 python3 tools/gpr_cam.py calibrate flat-field /mnt/ssd/flat_bl01.gvid --output flat.json
 python3 tools/gpr_cam.py calibrate color-chart --d65-clip /mnt/ssd/cc_d65.gvid --tungsten-clip /mnt/ssd/cc_2856k.gvid --output color.json
 python3 tools/gpr_cam.py calibrate lens-geometry /mnt/ssd/checkerboard.gvid --output geom.json
+python3 tools/gpr_cam.py calibrate psf /mnt/ssd/starfield_bl01.gvid --output psf.json
 python3 tools/gpr_cam.py calibrate imx477-profile --output noise.json
 python3 tools/gpr_cam.py calibrate compile-profile \
   --name "Sony IMX477 + Official 16mm f/1.4 C-Mount" \
-  --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --noise noise.json \
+  --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --psf psf.json --noise noise.json \
   --output /mnt/ssd/takes/imx477_16mm_profile.json
 ```
+
+### Universal Apple Cinema Monitor (macOS + iPhone/iPad) & iPhone PWA
+- **Instant iPhone/iPad Full-Screen Monitor (zero install):** Open `http://<pi-ip>:8080` in Safari and tap **Share → Add to Home Screen**. Includes ARRI/SmallHD IRE **False Color**, live 32-column **Luma Waveform** (tap scope to switch Waveform ↔ RGB Histogram), `1:1` RAW focus zoom, `5-ZONE` corner tilt balance, Shutter Angle (`45°/90°/180°/360°`), ISO, `ETTR`, and Takes drawer.
+- **Native Universal SwiftUI App (`apps/GprCinemaMonitor/`):** Open `apps/GprCinemaMonitor/Package.swift` in Xcode (targeting macOS 14+ or iOS/iPadOS 17+) or run `cd apps/GprCinemaMonitor && swift run` on macOS. Connects over Wi-Fi, Ethernet, or USB-C tethering with Bonjour discovery, native Metal/Canvas Waveform & RGB Histogram scopes, and one-tap `.gvid` take downloads.
 
 ### Measured Live Pi 5 + IMX477 Throughput (0 Overruns Across Verified Modes)
 

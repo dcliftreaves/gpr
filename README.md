@@ -57,18 +57,21 @@ python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
 # 5. Stream-render a calibrated ProRes 422 HQ + synced PCM audio master via C++ gpr_render_pipe
-#    (Hamilton-Adams demosaic + DNG NoiseProfile 51041 5-frame Bayer temporal Wiener denoiser + OpcodeList3 lateral-CA + GainMap)
-python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --temporal-denoise 5f --look look.json
+#    (Hamilton-Adams demosaic + DNG NoiseProfile 51041 5-frame Bayer temporal Wiener denoiser
+#     + OpcodeList3 lateral-CA + GainMap + spatially-varying 9-zone damped Richardson-Lucy PSF deconvolution)
+python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --temporal-denoise 5f --psf imx477_16mm_profile.json --look look.json
 
-# 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, tilt-immune radial GainMap, Dual-Illuminant ColorChecker, lateral CA)
-python3 tools/gpr_cam.py calibrate compile-profile --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --output imx477_16mm_profile.json
+# 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, tilt-immune radial GainMap, Dual-Illuminant ColorChecker, lateral CA, 9-zone pinhole PSF/MTF50)
+python3 tools/gpr_cam.py calibrate psf starfield_bl01.gvid --output psf.json
+python3 tools/gpr_cam.py calibrate compile-profile --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --psf psf.json --output imx477_16mm_profile.json
 ```
 
 ---
 
-## Raspberry Pi HQ Camera (IMX477) & CinePi Setup
+## Raspberry Pi HQ Camera (IMX477), CinePi & Apple Cinema Monitor
 Ordered a **Raspberry Pi HQ Camera** or building a **CinePi** rig?
 - **One-Command Pi 5 Installer & `.deb` Builder:** Run `./tools/install_pi_hq.sh` (or `./tools/install_pi_hq.sh --build-deb --cinepi-redis 127.0.0.1:6379`) on Raspberry Pi OS Bookworm to install `gpr_libcamera_app`, `gpr-cam`, and the boot-time `:8080` Cinema Monitor service.
+- **Universal macOS + iPhone/iPad Cinema Monitor:** Open [`apps/GprCinemaMonitor/Package.swift`](apps/GprCinemaMonitor/Package.swift) in Xcode (or `swift run` on macOS) for a native SwiftUI cinema monitor over Wi-Fi, Ethernet, or USB-C tethering with Bonjour discovery, `1:1` RAW focus zoom, `5-ZONE` tilt meter, ARRI/SmallHD IRE False Color, Luma Waveform / RGB Histogram, and one-tap Takes download — or open `http://<pi-ip>:8080` in iPhone Safari and tap **Share → Add to Home Screen** for instant full-screen PWA monitoring.
 - Follow the **[Pi HQ Camera Quickstart](docs/stock-pi-hq-quickstart.md)** and **[CinePi Integration Guide](docs/stock-cinepi-integration.md)** (`--cinepi-redis` GPIO/OLED bridge & `<gpr/gpr_cinepi_sink.hpp>` C++ sink).
 
 ---
