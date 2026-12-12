@@ -48,7 +48,8 @@ public struct CinemaMonitorView: View {
     @State private var showCrosshair: Bool = false
     @State private var showCleanFeed: Bool = false
     @State private var showFiveZones: Bool = false
-    @State private var scopeMode: ScopeMode = .waveform
+    @State private var scopeMode: ScopeMode = .parade
+    @StateObject private var scopeEngine = LiveScopeEngine()
     @State private var expandScope: Bool = false
     @State private var showTakesSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
@@ -891,16 +892,28 @@ public struct CinemaMonitorView: View {
 
     private var bottomDock: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            let clipM = ExposureClipMetrics.compute(from: cam.status)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(scopeMode.rawValue)
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.8))
-                    Text("AVG \(clipM.avgIRE)%")
-                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Spacer()
+            let clipM = scopeEngine.scopeImage != nil ? scopeEngine.metrics : ExposureClipMetrics.compute(from: cam.status)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 4) {
+                    ForEach(ScopeMode.allCases, id: \.self) { m in
+                        Button {
+                            scopeMode = m
+                            scopeEngine.ingest(frame: cam.displayFrame ?? cam.latestFrame, mode: m, force: true)
+                        } label: {
+                            Text(m.rawValue)
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(scopeMode == m ? .black : .white.opacity(0.65))
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(scopeMode == m ? Color.orange : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 4)
+                    if expandScope {
+                        Text("AVG \(clipM.avgIRE)%")
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
                     if clipM.highlightClipPct > 0.2 {
                         Text(String(format: "CLIP %.1f%%", clipM.highlightClipPct))
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -910,7 +923,7 @@ public struct CinemaMonitorView: View {
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .foregroundStyle(.cyan)
                     } else {
-                        Text("EXP OK")
+                        Text("OK")
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .foregroundStyle(.green)
                     }
@@ -923,13 +936,30 @@ public struct CinemaMonitorView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                ScopeCanvasView(status: cam.status, mode: scopeMode, showLabels: expandScope)
-                    .frame(width: expandScope ? 340 : 210, height: expandScope ? 128 : 66)
-                    .onTapGesture { scopeMode = scopeMode.next }
+                ScopeCanvasView(
+                    scopeImage: scopeEngine.scopeImage,
+                    metrics: clipM,
+                    mode: scopeMode,
+                    showLabels: expandScope
+                )
+                .frame(width: expandScope ? 400 : 244, height: expandScope ? 172 : 84)
+                .onTapGesture {
+                    let next = scopeMode.next
+                    scopeMode = next
+                    scopeEngine.ingest(frame: cam.displayFrame ?? cam.latestFrame, mode: next, force: true)
+                }
             }
             .padding(8)
-            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
+            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+            .onReceive(cam.$displayFrame) { img in
+                scopeEngine.ingest(frame: img ?? cam.latestFrame, mode: scopeMode)
+            }
+            .onReceive(cam.$latestFrame) { img in
+                if cam.displayFrame == nil {
+                    scopeEngine.ingest(frame: img, mode: scopeMode)
+                }
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
