@@ -904,6 +904,8 @@ public struct CinemaMonitorView: View {
                         } label: {
                             Text(m.rawValue)
                                 .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(scopeMode == m ? .black : .white.opacity(0.65))
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .background(scopeMode == m ? Color.orange : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
@@ -914,19 +916,27 @@ public struct CinemaMonitorView: View {
                     if expandScope {
                         Text("AVG \(clipM.avgIRE)%")
                             .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.white.opacity(0.55))
                     }
                     if clipM.highlightClipPct > 0.2 {
                         Text(String(format: "CLIP %.1f%%", clipM.highlightClipPct))
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.red)
                     } else if clipM.shadowCrushPct > 1.5 {
                         Text(String(format: "BLK %.1f%%", clipM.shadowCrushPct))
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.cyan)
                     } else {
                         Text("OK")
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.green)
                     }
                     Button {
@@ -938,6 +948,7 @@ public struct CinemaMonitorView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                .frame(width: expandScope ? 380 : 244)
                 ScopeCanvasView(
                     status: cam.status,
                     scopeImage: scopeEngine.scopeImage,
@@ -945,7 +956,7 @@ public struct CinemaMonitorView: View {
                     mode: scopeMode,
                     showLabels: expandScope
                 )
-                .frame(width: expandScope ? 400 : 244, height: expandScope ? 172 : 84)
+                .frame(width: expandScope ? 380 : 244, height: expandScope ? 164 : 80)
                 .onTapGesture {
                     let next = scopeMode.next
                     scopeMode = next
@@ -989,9 +1000,6 @@ public struct CinemaMonitorView: View {
                     }
                     assistPill(aspectGuide == .off ? "GUIDE" : aspectGuide.rawValue, active: aspectGuide != .off) {
                         toggleDrawer(.guides)
-                    }
-                    assistPill("ETTR", active: cam.status?.ettr == true) {
-                        cam.sendControl([("ettr", (cam.status?.ettr ?? false) ? "0" : "1")])
                     }
                     let curView = (cam.status?.viewMode ?? "filmic").lowercased()
                     assistPill(curView.uppercased(), active: curView != "rec709") {
