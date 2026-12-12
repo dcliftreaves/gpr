@@ -6,15 +6,41 @@ import UniformTypeIdentifiers
 private enum ActiveDrawer: Equatable {
     case none
     case cameras
+    case resolution
+    case fps
     case shutter
     case iso
     case codec
     case filmPack
+    case guides
+}
+
+private enum AspectGuide: String, CaseIterable, Identifiable {
+    case off = "OFF"
+    case scope239 = "2.39:1"
+    case flat185 = "1.85:1"
+    case uhd169 = "16:9"
+    case open43 = "4:3"
+    case vertical916 = "9:16"
+
+    var id: String { rawValue }
+
+    var ratio: CGFloat? {
+        switch self {
+        case .off: return nil
+        case .scope239: return 2.39
+        case .flat185: return 1.85
+        case .uhd169: return 16.0 / 9.0
+        case .open43: return 4.0 / 3.0
+        case .vertical916: return 9.0 / 16.0
+        }
+    }
 }
 
 public struct CinemaMonitorView: View {
     @ObservedObject var cam: CameraConnection
     @State private var activeDrawer: ActiveDrawer = .none
+    @State private var aspectGuide: AspectGuide = .scope239
     @State private var showCleanFeed: Bool = false
     @State private var showFiveZones: Bool = false
     @State private var showWaveform: Bool = true
@@ -179,6 +205,15 @@ public struct CinemaMonitorView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
+
+                    // True aspect-ratio cinema matte & frame guides computed on the exact fitted video rect
+                    if let targetRatio = aspectGuide.ratio {
+                        aspectGuideOverlay(
+                            containerSize: geo.size,
+                            videoAspect: CGFloat(img.width) / max(1, CGFloat(img.height)),
+                            guideRatio: targetRatio
+                        )
+                    }
                 } else {
                     cameraRadarEmptyState
                 }
@@ -306,7 +341,23 @@ public struct CinemaMonitorView: View {
                         toggleDrawer(.cameras)
                     }
 
-                    telemetryStatus(label: "FPS", value: "\(fps)")
+                    telemetryPill(
+                        label: "RES",
+                        value: cam.status.map { "\($0.width)×\($0.height)" } ?? "2028×1520",
+                        accent: .white,
+                        active: activeDrawer == .resolution
+                    ) {
+                        toggleDrawer(.resolution)
+                    }
+
+                    telemetryPill(
+                        label: "FPS",
+                        value: "\(fps)",
+                        accent: .white,
+                        active: activeDrawer == .fps
+                    ) {
+                        toggleDrawer(.fps)
+                    }
 
                     telemetryPill(
                         label: "SHUTTER",
@@ -472,6 +523,52 @@ public struct CinemaMonitorView: View {
                     pillChoice("MANUAL IP…") {
                         activeDrawer = .none
                         showSettingsSheet = true
+                    }
+                }
+            }
+
+        case .resolution:
+            drawerShell(title: "SENSOR RESOLUTION & READOUT MODE (RECONFIGURES CAMERA IN ~1s)") {
+                HStack(spacing: 8) {
+                    let curW = cam.status?.width ?? 2028
+                    let curH = cam.status?.height ?? 1520
+                    ForEach([
+                        ("2K OPEN GATE (2028×1520)", 2028, 1520),
+                        ("2K 16:9 50P (2028×1080)", 2028, 1080),
+                        ("4K 12MP 10P (4056×3040)", 4056, 3040),
+                    ], id: \.0) { lbl, rw, rh in
+                        pillChoice(lbl, selected: curW == rw && curH == rh) {
+                            cam.sendControl([("res", "\(rw)x\(rh)")])
+                            showToast("Switching sensor to \(rw)×\(rh)…")
+                            activeDrawer = .none
+                        }
+                    }
+                }
+            }
+
+        case .fps:
+            drawerShell(title: "PROJECT FRAME RATE (LIVE SENSOR TIMING)") {
+                HStack(spacing: 8) {
+                    let maxFps = (cam.status?.width ?? 2028) > 2400 ? 10 : ((cam.status?.height ?? 1520) <= 1080 ? 50 : 35)
+                    let rates = maxFps <= 10 ? [5, 10] : (maxFps >= 50 ? [24, 25, 30, 48, 50] : [24, 25, 30])
+                    ForEach(rates, id: \.self) { rate in
+                        pillChoice("\(rate) FPS", selected: fps == rate) {
+                            cam.sendControl([("fps", "\(rate)")])
+                            showToast("Frame rate set to \(rate) fps")
+                            activeDrawer = .none
+                        }
+                    }
+                }
+            }
+
+        case .guides:
+            drawerShell(title: "CINEMA ASPECT-RATIO FRAME GUIDES") {
+                HStack(spacing: 8) {
+                    ForEach(AspectGuide.allCases) { g in
+                        pillChoice(g.rawValue, selected: aspectGuide == g) {
+                            aspectGuide = g
+                            activeDrawer = .none
+                        }
                     }
                 }
             }
@@ -740,6 +837,9 @@ public struct CinemaMonitorView: View {
                     assistPill("5-ZONE", active: showFiveZones) {
                         showFiveZones.toggle()
                     }
+                    assistPill(aspectGuide == .off ? "GUIDE" : aspectGuide.rawValue, active: aspectGuide != .off) {
+                        toggleDrawer(.guides)
+                    }
                     assistPill("ETTR", active: cam.status?.ettr == true) {
                         cam.sendControl([("ettr", (cam.status?.ettr ?? false) ? "0" : "1")])
                     }
@@ -771,6 +871,41 @@ public struct CinemaMonitorView: View {
     }
 
     // MARK: - 5-Zone Overlay, Settings (Buried Manual IP), & Takes Sheet
+
+    private func aspectGuideOverlay(containerSize: CGSize, videoAspect: CGFloat, guideRatio: CGFloat) -> some View {
+        let contAspect = containerSize.width / max(1, containerSize.height)
+        let vidW = contAspect > videoAspect ? containerSize.height * videoAspect : containerSize.width
+        let vidH = contAspect > videoAspect ? containerSize.height : containerSize.width / max(0.01, videoAspect)
+        let guideW = min(vidW, vidH * guideRatio)
+        let guideH = min(vidH, vidW / max(0.01, guideRatio))
+        let padX = max(0, (vidW - guideW) * 0.5)
+        let padY = max(0, (vidH - guideH) * 0.5)
+
+        return ZStack {
+            // Translucent cinema letterbox / pillarbox matte strictly inside the fitted video rect
+            VStack(spacing: 0) {
+                if padY > 0.5 {
+                    Color.black.opacity(0.62).frame(width: vidW, height: padY)
+                }
+                HStack(spacing: 0) {
+                    if padX > 0.5 {
+                        Color.black.opacity(0.62).frame(width: padX, height: guideH)
+                    }
+                    Rectangle()
+                        .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                        .frame(width: guideW, height: guideH)
+                    if padX > 0.5 {
+                        Color.black.opacity(0.62).frame(width: padX, height: guideH)
+                    }
+                }
+                if padY > 0.5 {
+                    Color.black.opacity(0.62).frame(width: vidW, height: padY)
+                }
+            }
+            .frame(width: vidW, height: vidH)
+        }
+        .allowsHitTesting(false)
+    }
 
     private func fiveZoneOverlay(zones: [Double], balance: Double) -> some View {
         let maxZ = max(0.01, zones.max() ?? 1.0)

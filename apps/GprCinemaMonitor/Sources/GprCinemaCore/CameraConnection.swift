@@ -49,6 +49,9 @@ public final class CameraConnection: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(selectedLook.id, forKey: "gpr.selectedLookId")
             regradeLatestFrame()
+            if isConnected {
+                sendControl([("look", selectedLook.id)])
+            }
         }
     }
     @Published public private(set) var takes: [RecordedTake] = []
