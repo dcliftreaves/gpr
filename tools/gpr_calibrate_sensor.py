@@ -275,9 +275,18 @@ def pack_dng_gain_map_opcode_list(phase_grids, width: int, height: int) -> bytes
     return struct.pack(">I", len(records)) + b"".join(records)
 
 
-def compute_flat_field_gain_maps(frames, black_level: float, grid_rows: int = 16, grid_cols: int = 16):
-    """Compute 4 center-normalized CFA-phase GainMap grids from static flat-field Bayer frames."""
+def compute_flat_field_gain_maps(frames, black_level: float, grid_rows: int = 16, grid_cols: int = 16,
+                                 mode: str = "radial", return_diagnostics: bool = False):
+    """Compute 4 center-normalized CFA-phase GainMap grids from static flat-field Bayer frames.
+
+    When mode='radial' (default), decomposes log-intensity into asymmetric illumination tilt
+    (u, v, u*v — from an angled monitor, window, or uneven wall, which is discarded) and
+    even-symmetric optical vignetting + CRA color shading (u^2, v^2, u^2*v^2, u^4, v^4),
+    enforcing physical gain >= 1.0 everywhere. Pass mode='raw' only for calibrated integrating spheres.
+    """
     import numpy as np
+    if mode not in ("radial", "raw"):
+        raise ValueError(f"Unsupported flat-field mode {mode!r} (expected 'radial' or 'raw')")
     avg = np.mean(np.stack(frames, axis=0), axis=0)
     if isinstance(black_level, (list, tuple)):
         bl_map = np.zeros_like(avg)
@@ -286,7 +295,20 @@ def compute_flat_field_gain_maps(frames, black_level: float, grid_rows: int = 16
         sig = np.maximum(1.0, avg - bl_map)
     else:
         sig = np.maximum(1.0, avg - float(black_level))
+
+    u_1d = np.linspace(-1.0, 1.0, grid_cols, dtype=np.float64) if grid_cols > 1 else np.zeros(1)
+    v_1d = np.linspace(-1.0, 1.0, grid_rows, dtype=np.float64) if grid_rows > 1 else np.zeros(1)
+    vv, uu = np.meshgrid(v_1d, u_1d, indexing="ij")
+    u2, v2 = uu * uu, vv * vv
+    X_design = np.column_stack([
+        np.ones(uu.size),
+        uu.reshape(-1), vv.reshape(-1), (uu * vv).reshape(-1),
+        u2.reshape(-1), v2.reshape(-1), (u2 * v2).reshape(-1),
+        (u2 * u2).reshape(-1), (v2 * v2).reshape(-1),
+    ])
+
     phase_grids = []
+    max_tilt_ratio = 0.0
     for phase in range(4):
         sy, sx = phase // 2, phase % 2
         sub = sig[sy::2, sx::2]
@@ -301,11 +323,31 @@ def compute_flat_field_gain_maps(frames, black_level: float, grid_rows: int = 16
                 xc = int(round(c * (sw - 1) / max(1, grid_cols - 1)))
                 x0, x1 = max(0, xc - rx), min(sw, xc + rx + 1)
                 grid[r, c] = float(np.median(sub[y0:y1, x0:x1]))
-        cr0, cr1 = max(0, grid_rows // 2 - 1), min(grid_rows, grid_rows // 2 + 1)
-        cc0, cc1 = max(0, grid_cols // 2 - 1), min(grid_cols, grid_cols // 2 + 1)
-        center_ref = float(np.mean(grid[cr0:cr1, cc0:cc1]))
-        gains = np.clip(center_ref / np.maximum(1.0, grid), 0.25, 8.0)
+
+        log_g = np.log(np.maximum(1.0, grid)).reshape(-1)
+        coef, _, _, _ = np.linalg.lstsq(X_design, log_g, rcond=None)
+        tilt_field = coef[1] * uu + coef[2] * vv + coef[3] * (uu * vv)
+        tilt_span = float(np.exp(np.max(tilt_field) - np.min(tilt_field)) - 1.0)
+        max_tilt_ratio = max(max_tilt_ratio, tilt_span)
+
+        if mode == "raw":
+            cr0, cr1 = max(0, grid_rows // 2 - 1), min(grid_rows, grid_rows // 2 + 1)
+            cc0, cc1 = max(0, grid_cols // 2 - 1), min(grid_cols, grid_cols // 2 + 1)
+            center_ref = float(np.mean(grid[cr0:cr1, cc0:cc1]))
+            gains = np.clip(center_ref / np.maximum(1.0, grid), 0.25, 8.0)
+        else:
+            sym_drop = -(
+                coef[4] * u2 + coef[5] * v2 + coef[6] * (u2 * v2)
+                + coef[7] * (u2 * u2) + coef[8] * (v2 * v2)
+            )
+            gains = np.clip(np.exp(np.maximum(0.0, sym_drop)), 1.0, 8.0)
         phase_grids.append([[round(float(gains[r, c]), 6) for c in range(grid_cols)] for r in range(grid_rows)])
+
+    if return_diagnostics:
+        return phase_grids, {
+            "flat_mode": mode,
+            "illumination_tilt_pct": round(100.0 * max_tilt_ratio, 2),
+        }
     return phase_grids
 
 
@@ -314,7 +356,10 @@ def cmd_flat_field(args):
     decoder = find_binary("stock_video", args.decoder_bin)
     frames = extract_dng_frames(args.clip, decoder)
     h, w = frames[0].shape
-    grids = compute_flat_field_gain_maps(frames, args.black_level, args.grid_rows, args.grid_cols)
+    flat_mode = getattr(args, "flat_mode", "radial") or "radial"
+    grids, diag = compute_flat_field_gain_maps(
+        frames, args.black_level, args.grid_rows, args.grid_cols, mode=flat_mode, return_diagnostics=True,
+    )
     op_bytes = pack_dng_gain_map_opcode_list(grids, w, h)
 
     if args.base_metadata:
@@ -331,6 +376,8 @@ def cmd_flat_field(args):
             "height": h,
             "grid_rows": args.grid_rows,
             "grid_cols": args.grid_cols,
+            "flat_mode": diag["flat_mode"],
+            "illumination_tilt_pct": diag["illumination_tilt_pct"],
             "phase_gain_maps": grids,
             "dng_tag_51009": raw_media.record(51009, 7, len(op_bytes), op_bytes),
         }
@@ -957,6 +1004,8 @@ def main():
     ff.add_argument("--black-level", type=float, default=256.0)
     ff.add_argument("--grid-rows", type=int, default=16)
     ff.add_argument("--grid-cols", type=int, default=16)
+    ff.add_argument("--flat-mode", choices=("radial", "raw"), default="radial",
+                    help="Symmetric tilt-immune optical fit ('radial', default) or direct integrating-sphere grid ('raw')")
     ff.add_argument("--base-metadata", type=Path, help="Optional gpr.raw_metadata.v1 JSON to inject tag 51009 into")
     ff.add_argument("--decoder-bin", type=Path)
     ff.add_argument("--output", type=Path)

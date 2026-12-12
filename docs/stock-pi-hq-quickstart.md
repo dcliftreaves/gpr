@@ -25,9 +25,15 @@ On Pi 5, RP1's CFE delivers uncompressed Bayer frames as 16-bit `BYR2` (`SBGGR16
 | **2×2 Binned 16:9** | `2028×1080` (16:9) | 12-bit `BGGR` | 24–50 fps | Widescreen 24/30/50 fps RAW video (`an02` hits 50 fps @ 23.7 MB/s!) |
 | **Full 12.3 MP Sensor** | `4056×3040` (4:3) | 12-bit `BGGR` | 10 fps | Full-sensor 4K+ RAW timelapse, bursts, and calibration stills |
 
-## 2. Build the Capture Engine + `libcamera` Adapter
+## 2. One-Command Pi 5 Install (or Manual CMake Build)
 
 ```sh
+# Option A: One-command installer (installs dependencies, builds Release binaries,
+#           installs /usr/local/bin/gpr-cam, optional arm64 .deb, and enables :8080 live HUD service)
+./tools/install_pi_hq.sh
+# (For CinePi rigs with GPIO REC / rotary encoders / I2C OLED on Redis, add: --cinepi-redis 127.0.0.1:6379)
+
+# Option B: Manual CMake build
 cmake -S . -B build-pi-cam -DCMAKE_BUILD_TYPE=Release \
   -DGPR_BUILD_SDK=OFF -DGPR_BUILD_STILL_APPS=OFF -DGPR_BUILD_LEGACY_CLI=OFF \
   -DGPR_ENABLE_VIDEO=ON -DGPR_BUILD_CAPTURE_APP=ON \
@@ -41,10 +47,9 @@ Use an SSD (e.g. USB-3 or NVMe at `/mnt/ssd`) for sustained `BL01`/`AN01` captur
 
 ```sh
 # 1. Launch the live phone/browser Cinema Monitor HUD (http://<pi-ip>:8080/)
-#    Includes 1:1 sensor FOCUS ZOOM, focus peaking, peak-hold focus meter, highlight zebras, RGB histogram,
+#    Includes 1:1 sensor FOCUS ZOOM, 5-ZONE corner focus/tilt alignment grid, focus peaking, zebras, RGB histogram,
 #    Cinema Shutter-Angle presets (180°, 172.8° 50Hz, 144° 60Hz, 90°, 360°), Highlight-Safe ETTR (-0.7 EV),
-#    ISO / AWB lock / codec selector (AN02, AN01, BL01, VC-5), Recorded Takes HTTP downloader, and REC / STOP.
-#    (Auto-loads <out-dir>/imx477_16mm_profile.json if present, or pass --camera-profile explicitly.)
+#    optional CinePi Redis GPIO/OLED sync (--cinepi-redis 127.0.0.1:6379), Recorded Takes downloader, and REC / STOP.
 python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080 --codec an02
 
 # Or record a headless clip directly (with optional synced ALSA WAV audio sidecar):
@@ -71,14 +76,14 @@ python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 # Or unpack standalone DNG files to disk:
 python3 tools/gpr_cam.py export /mnt/ssd/shot_an02.gvid --out-dir /mnt/ssd/shot_dng
 
-# 5. Stream-render a calibrated Rec.709 ProRes 422 HQ .mov via C++ gpr_render_pipe
-#    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + Dual-Illuminant DNG color + GainMap shading;
-#     ~36–56 fps on Apple Silicon Mac, ~3.1–4.3 fps on Pi 5, zero temporary TIFF writes)
-python3 tools/gpr_cam.py render /mnt/ssd/shot_an02.gvid --output /mnt/ssd/shot_prores.mov --demosaic ha
+# 5. Stream-render a calibrated Rec.709 ProRes 422 HQ + synced PCM audio .mov via C++ gpr_render_pipe
+#    (Hamilton-Adams demosaic + Bayer defect healing + Dual-Illuminant DNG color + GainMap + OpcodeList3 lateral-CA
+#     + optional 5-frame DNG NoiseProfile 51041 Bayer temporal Wiener denoiser; auto-muxes <clip>.wav sidecars!)
+python3 tools/gpr_cam.py render /mnt/ssd/shot_an02.gvid --output /mnt/ssd/shot_prores.mov --demosaic ha --temporal-denoise 5f
 
 # 6. Full Sensor + C-Mount Lens DNG 1.4 Physical Calibration Suite:
 #    - dark-frame:      4-phase BlackLevel (50714), temporal read_sigma, DSNU, and OpcodeList1 FixBadPixelsList (51008)
-#    - flat-field:      4-CFA-phase (B, Gb, Gr, R) 16x16 OpcodeList2 GainMap (51009) for color shading & vignetting
+#    - flat-field:      Tilt-immune radial 4-CFA-phase (B, Gb, Gr, R) 16x16 OpcodeList2 GainMap (51009) (--flat-mode radial)
 #    - color-chart:     Dual-Illuminant (StdA 2856K + D65 6504K) ColorMatrix1/2 (50721/50722) & ForwardMatrix1/2 (50964/50965)
 #    - lens-geometry:   Sub-pixel checkerboard distortion & lateral chromatic aberration OpcodeList3 WarpRectilinear (51022)
 #    - compile-profile: Bundles all DNG tags + PTC noise model into a single live camera profile JSON

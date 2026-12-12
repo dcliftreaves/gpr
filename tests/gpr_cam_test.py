@@ -788,6 +788,215 @@ class GprCamTest(unittest.TestCase):
             for expected_code in (50714, 50721, 50722, 50778, 50779, 50964, 50965, 51008, 51022):
                 self.assertIn(expected_code, codes)
 
+    def test_tilt_immune_radial_flat_field_rejects_screen_gradient(self):
+        """Verify radial flat-field strips diagonal LCD/wall illumination tilt while recovering optical vignetting."""
+        import gpr_calibrate_sensor
+        h, w = 96, 128
+        yy, xx = np.mgrid[0:h, 0:w]
+        u = 2.0 * (xx / (w - 1)) - 1.0
+        v = 2.0 * (yy / (h - 1)) - 1.0
+        r2 = 0.5 * (u * u + v * v)
+        optical_vig = 1.0 - 0.24 * r2
+        lcd_diagonal_tilt = np.exp(0.28 * u + 0.22 * v)  # strong asymmetric screen viewing-angle ramp!
+        frame = np.clip(np.round(256.0 + 1800.0 * optical_vig * lcd_diagonal_tilt), 0, 4095).astype(np.uint16)
+
+        grids, diag = gpr_calibrate_sensor.compute_flat_field_gain_maps(
+            [frame, frame], 256.0, grid_rows=12, grid_cols=16, mode="radial", return_diagnostics=True,
+        )
+        self.assertGreater(diag["illumination_tilt_pct"], 80.0)
+        g0 = np.array(grids[0], dtype=np.float64)
+        # All 4 corners must be symmetric and >= 1.25 (never < 1.0 in the bright bottom-right corner!)
+        self.assertAlmostEqual(g0[0, 0], g0[-1, -1], places=4)
+        self.assertAlmostEqual(g0[0, -1], g0[-1, 0], places=4)
+        self.assertGreaterEqual(float(g0.min()), 1.0)
+        self.assertAlmostEqual(float(g0[0, 0]), 1.0 / 0.76, delta=0.05)
+
+    def test_temporal_bayer_wiener_denoiser_and_motion_preservation(self):
+        """Verify 5-frame DNG NoiseProfile (51041) Bayer temporal Wiener filter improves SNR > 4 dB with zero ghosting."""
+        import raw_media
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 128, 96, 12
+            span = 4095.0 - 256.0
+            alpha_adu, read_adu = 1.5152, 4.98  # Sony IMX477 ISO 1600
+            dng_s = alpha_adu / span
+            dng_o = (read_adu / span) ** 2
+
+            cal = metadata(width=w, height=h, bits=bits, cfa="BGGR")
+            np_bytes = struct.pack("<8d", *(dng_s, dng_o) * 4)
+            cal["image"].append(raw_media.record(51041, 12, 8, np_bytes))
+            raw_media.validate(cal)
+            meta_p = root / "iso1600_meta.json"
+            meta_p.write_text(json.dumps(cal))
+
+            yy, xx = np.mgrid[0:h, 0:w]
+            clean_bg = np.where((xx // 16) % 2 == 0, 900.0, 1500.0)
+            rng = np.random.default_rng(20261211)
+            raw_paths = []
+            gt_mid = None
+            for fi in range(5):
+                sig = clean_bg.copy()
+                # Fast moving vertical bar shifts +20 px per frame (at x=54..66 in middle frame fi=2)
+                bx0 = 14 + fi * 20
+                sig[24:72, bx0:bx0 + 12] = 3100.0
+                if fi == 2:
+                    gt_mid = sig.copy()
+                var_adu = alpha_adu * sig + read_adu * read_adu
+                noisy = np.clip(np.round(256.0 + sig + rng.normal(0.0, np.sqrt(var_adu))), 0, 4095).astype(np.uint16)
+                rp = root / f"f_{fi}.raw"
+                noisy.tofile(rp)
+                raw_paths.append(rp)
+
+            gt_raw_p = root / "gt_mid.raw"
+            np.clip(np.round(256.0 + gt_mid), 0, 4095).astype(np.uint16).tofile(gt_raw_p)
+            gt_clip = root / "gt.gvid"
+            subprocess.run([
+                str(args.capture), "--input", str(gt_raw_p), "--source-metadata", str(meta_p),
+                "--output", str(gt_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "1", "--fps-num", "24", "--fps-den", "1", "--workspace-mib", "0",
+            ], check=True, capture_output=True)
+
+            noisy_clip = root / "noisy5.gvid"
+            subprocess.run([
+                str(args.capture),
+                *sum([["--input", str(p)] for p in raw_paths], []),
+                *sum([["--source-metadata", str(meta_p)] for _ in raw_paths], []),
+                "--output", str(noisy_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "5", "--queue", "8", "--submit-timeout-ms", "1000",
+                "--fps-num", "24", "--fps-den", "1", "--workspace-mib", "0",
+            ], check=True, capture_output=True)
+
+            spec_p = root / "spec.txt"
+            spec_lines = ["LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0"]
+            for _ in range(5):
+                spec_lines.append(f"FRAME 256.0 4095.0 1.0 1.0 1.0 1 0 0 0 1 0 0 0 1 {dng_s:.8e} {dng_o:.8e}")
+            spec_p.write_text("\n".join(spec_lines) + "\n")
+
+            gt_rgb_p = root / "gt.rgb48"
+            off_rgb_p = root / "off.rgb48"
+            den_rgb_p = root / "den5.rgb48"
+            subprocess.run([str(args.render_pipe), "--clip", str(gt_clip), "--spec", str(spec_p),
+                            "--dpc", "off", "--output-raw", str(gt_rgb_p)], check=True, capture_output=True)
+            subprocess.run([str(args.render_pipe), "--clip", str(noisy_clip), "--spec", str(spec_p),
+                            "--dpc", "off", "--temporal-denoise", "off", "--output-raw", str(off_rgb_p)], check=True, capture_output=True)
+            subprocess.run([str(args.render_pipe), "--clip", str(noisy_clip), "--spec", str(spec_p),
+                            "--dpc", "off", "--temporal-denoise", "5f", "--output-raw", str(den_rgb_p)], check=True, capture_output=True)
+
+            gt_img = np.fromfile(gt_rgb_p, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+            off_mid = np.fromfile(off_rgb_p, dtype="<u2").reshape(5, h, w, 3)[2].astype(np.float64) / 65535.0
+            den_mid = np.fromfile(den_rgb_p, dtype="<u2").reshape(5, h, w, 3)[2].astype(np.float64) / 65535.0
+
+            # 1. Static region (top strip y=4..20): MSE must drop by > 3.2x (> +5 dB PSNR improvement!)
+            mse_off = float(np.mean((off_mid[4:20, 8:-8] - gt_img[4:20, 8:-8]) ** 2))
+            mse_den = float(np.mean((den_mid[4:20, 8:-8] - gt_img[4:20, 8:-8]) ** 2))
+            self.assertLess(mse_den, mse_off / 3.2)
+
+            # 2. Moving bar in frame #2 (y=30..66, x=56..64) & frame #1's vacated spot (x=36..44): zero ghosting!
+            bar_err = float(np.abs(den_mid[30:66, 56:64].mean() - gt_img[30:66, 56:64].mean()))
+            vacated_err = float(np.abs(den_mid[30:66, 36:44].mean() - gt_img[30:66, 36:44].mean()))
+            self.assertLess(bar_err, 0.025)
+            self.assertLess(vacated_err, 0.025)
+
+    def test_opcode_list3_lateral_ca_correction_and_wav_sidecar_auto_mux(self):
+        """Verify OpcodeList3 WarpRectilinear lateral-CA removal in C++ and <stem>.wav 24-bit PCM auto-mux."""
+        import gpr_calibrate_sensor
+        import raw_media
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 160, 120, 12
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+            cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+
+            # Scene: optical bandlimited bright border ring near corners; Red channel magnified outward by 1.045x (~3.5 px CA!)
+            def box_ring(x_grid, y_grid):
+                r_ell = np.hypot((x_grid - cx) / 56.0, (y_grid - cy) / 38.0)
+                band = 0.5 * (1.0 + np.tanh((r_ell - 0.72) * 14.0)) * 0.5 * (1.0 - np.tanh((r_ell - 1.04) * 14.0))
+                return 300.0 + 2300.0 * band
+
+            g_true = box_ring(xx, yy)
+            # Red feature expanded outward by 1.045x on the sensor => observed at r_sensor = 1.045 * r_true
+            r_sensor = box_ring(cx + (xx - cx) / 1.045, cy + (yy - cy) / 1.045)
+            b_sensor = g_true
+
+            bayer = np.zeros((h, w), dtype=np.uint16)
+            bayer[0::2, 0::2] = np.round(256.0 + b_sensor[0::2, 0::2]).astype(np.uint16)
+            bayer[0::2, 1::2] = np.round(256.0 + g_true[0::2, 1::2]).astype(np.uint16)
+            bayer[1::2, 0::2] = np.round(256.0 + g_true[1::2, 0::2]).astype(np.uint16)
+            bayer[1::2, 1::2] = np.round(256.0 + r_sensor[1::2, 1::2]).astype(np.uint16)
+            raw_p = root / "ca.raw"
+            bayer.tofile(raw_p)
+
+            cal = metadata(width=w, height=h, bits=bits, cfa="BGGR")
+            warp_bytes = gpr_calibrate_sensor.pack_dng_warp_rectilinear(
+                [(1.045, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)], 0.5, 0.5,
+            )
+            cal["image"].append(raw_media.record(51022, 7, len(warp_bytes), warp_bytes))
+            raw_media.validate(cal)
+            meta_p = root / "ca_meta.json"
+            meta_p.write_text(json.dumps(cal))
+
+            clip_p = root / "take_ca.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw_p), "--source-metadata", str(meta_p),
+                "--output", str(clip_p), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True)
+
+            spec_p = root / "ca_spec.txt"
+            spec_p.write_text(
+                "LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0\n"
+                "WARP 0 0.5 0.5 1.045 0 0 0 0 0\n"
+                "WARP 1 0.5 0.5 1.000 0 0 0 0 0\n"
+                "WARP 2 0.5 0.5 1.000 0 0 0 0 0\n"
+                "FRAME 256.0 4095.0 1.0 1.0 1.0 1 0 0 0 1 0 0 0 1\n"
+                "FRAME 256.0 4095.0 1.0 1.0 1.0 1 0 0 0 1 0 0 0 1\n"
+            )
+            raw_noca = root / "noca.rgb48"
+            raw_ca = root / "ca.rgb48"
+            subprocess.run([str(args.render_pipe), "--clip", str(clip_p), "--spec", str(spec_p),
+                            "--ca-correct", "off", "--output-raw", str(raw_noca)], check=True, capture_output=True)
+            subprocess.run([str(args.render_pipe), "--clip", str(clip_p), "--spec", str(spec_p),
+                            "--ca-correct", "on", "--output-raw", str(raw_ca)], check=True, capture_output=True)
+
+            im_noca = np.fromfile(raw_noca, dtype="<u2").reshape(2, h, w, 3)[0].astype(np.float64) / 65535.0
+            im_ca = np.fromfile(raw_ca, dtype="<u2").reshape(2, h, w, 3)[0].astype(np.float64) / 65535.0
+            fringe_noca = float(np.mean(np.abs(im_noca[:, :, 0] - im_noca[:, :, 1])))
+            fringe_ca = float(np.mean(np.abs(im_ca[:, :, 0] - im_ca[:, :, 1])))
+            self.assertLess(fringe_ca, fringe_noca * 0.40)
+
+            # Write a 24-bit PCM <stem>.wav sidecar (take_ca.wav) and verify auto-mux in gpr_cam.py render!
+            if shutil.which("ffmpeg"):
+                wav_p = root / "take_ca.wav"
+                n_samp = 4000
+                pcm24 = b"\x00\x10\x02" * (n_samp * 2)
+                fmt = struct.pack("<HHIIHH", 1, 2, 48000, 48000 * 6, 6, 24)
+                body = b"WAVEfmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(pcm24)) + pcm24
+                wav_p.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+                mov_p = root / "take_ca.mov"
+                ren_out = subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "render", str(clip_p),
+                    "--output", str(mov_p), "--temporal-denoise", "3f",
+                    "--render-pipe-bin", str(args.render_pipe),
+                ], check=True, capture_output=True, text=True)
+                rep = json.loads(ren_out.stdout)
+                self.assertTrue(rep["lateral_ca_correction"])
+                self.assertEqual(rep["temporal_denoise"], "3f")
+                self.assertTrue(rep["audio_muxed"])
+                self.assertEqual(rep["audio_codec"], "pcm_s24le")
+
+            # Verify one-command Pi installer dry-run syntax check
+            dry_res = subprocess.run(
+                ["bash", str(TOOLS / "install_pi_hq.sh"), "--dry-run", "--build-deb", "--cinepi-redis", "127.0.0.1:6379"],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertIn("GPR_CPACK_DEB=ON", dry_res.stdout)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

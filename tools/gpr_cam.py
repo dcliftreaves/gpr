@@ -131,6 +131,8 @@ def cmd_record(args):
                 cmd.append("--prefer-16bit")
             if args.camera_profile:
                 cmd += ["--camera-profile", args.camera_profile]
+            if getattr(args, "cinepi_redis", ""):
+                cmd += ["--cinepi-redis", args.cinepi_redis]
             if clip_meta_path:
                 cmd += ["--clip-metadata", clip_meta_path]
             res = run(cmd)
@@ -168,6 +170,8 @@ def cmd_live(args):
             cmd.append("--prefer-16bit")
         if args.camera_profile:
             cmd += ["--camera-profile", str(args.camera_profile)]
+        if getattr(args, "cinepi_redis", ""):
+            cmd += ["--cinepi-redis", str(args.cinepi_redis)]
         if clip_meta_path:
             cmd += ["--clip-metadata", str(clip_meta_path)]
         rc = subprocess.call(cmd)
@@ -353,7 +357,49 @@ def _extract_frame_cal_from_rmeta(rmeta: dict, sample_bits: int, d50_xyz, xyz_d5
         m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
     else:
         m = np.eye(3, dtype=np.float32)
-    return black, white, wb, m
+
+    noise_s, noise_o = 3.0e-4, 1.0e-6
+    if 51041 in tags:
+        np_vals = raw_media.values(tags[51041])
+        if len(np_vals) >= 2:
+            noise_s = max(1e-9, float(np_vals[0]))
+            noise_o = max(1e-12, float(np_vals[1]))
+    return black, white, wb, m, noise_s, noise_o
+
+
+def _parse_dng_warp_rectilinear(rmeta: dict):
+    """Extract DNG 1.4 OpcodeList3 (tag 51022) WarpRectilinear (opcode 1) records as (plane, cx, cy, kr0..3, kt0..1)."""
+    if not isinstance(rmeta, dict):
+        return []
+    tags = {t["code"]: t for t in rmeta.get("image", [])}
+    if 51022 not in tags:
+        return []
+    data = raw_media.unpack_record(tags[51022])
+    if len(data) < 4:
+        return []
+    (count,) = struct.unpack_from(">I", data, 0)
+    pos = 4
+    warps = []
+    for _ in range(count):
+        if pos + 16 > len(data):
+            break
+        op_id, _ver, _flags, size = struct.unpack_from(">4I", data, pos)
+        pos += 16
+        if pos + size > len(data):
+            break
+        body = data[pos:pos + size]
+        pos += size
+        if op_id != 1 or len(body) < 4 + 48 + 16:
+            continue
+        (n_planes,) = struct.unpack_from(">I", body, 0)
+        if n_planes not in (1, 3) or len(body) < 4 + n_planes * 48 + 16:
+            continue
+        cx, cy = struct.unpack_from(">2d", body, 4 + n_planes * 48)
+        for p_idx in range(n_planes):
+            kr0, kr1, kr2, kr3, kt0, kt1 = struct.unpack_from(">6d", body, 4 + p_idx * 48)
+            plane_id = -1 if n_planes == 1 else p_idx
+            warps.append((plane_id, cx, cy, kr0, kr1, kr2, kr3, kt0, kt1))
+    return warps
 
 
 def _parse_dng_gain_maps(rmeta: dict):
@@ -404,6 +450,7 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
 
     cals = []
     gain_maps = _parse_dng_gain_maps(ext_meta) if ext_meta else []
+    warp_planes = _parse_dng_warp_rectilinear(ext_meta) if ext_meta else []
     with clip_path.open("rb") as f:
         hdr = stock_video.read_header(f)
         bits = hdr["sample_bits"]
@@ -417,7 +464,7 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
                 if magic != b"FRM2":
                     break
                 f.seek(psize, os.SEEK_CUR)
-                cals.append(fixed_cal or (0.0, float((1 << bits) - 1), np.ones(3), np.eye(3)))
+                cals.append(fixed_cal or (0.0, float((1 << bits) - 1), np.ones(3), np.eye(3), 3.0e-4, 1.0e-6))
         else:
             f.seek(64 + hdr["_metadata_size"])
             file_len = clip_path.stat().st_size
@@ -427,6 +474,8 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
                 clip_rmeta = hm if hm.get("schema") == raw_media.SCHEMA else hm.get("raw_metadata")
             if not gain_maps and clip_rmeta:
                 gain_maps = _parse_dng_gain_maps(clip_rmeta)
+            if not warp_planes and clip_rmeta:
+                warp_planes = _parse_dng_warp_rectilinear(clip_rmeta)
             while True:
                 rec = f.read(48)
                 if len(rec) < 48 or rec[:4] == b"END3":
@@ -455,8 +504,27 @@ def _scan_clip_frame_calibrations(clip_path: Path, ext_meta: dict, recover: bool
                         rmeta = clip_rmeta
                     if not gain_maps and rmeta:
                         gain_maps = _parse_dng_gain_maps(rmeta)
+                    if not warp_planes and rmeta:
+                        warp_planes = _parse_dng_warp_rectilinear(rmeta)
                     cals.append(_extract_frame_cal_from_rmeta(rmeta, bits, d50_xyz, xyz_d50_to_rec709))
-    return hdr, cals, gain_maps
+    return hdr, cals, gain_maps, warp_planes
+
+
+def _detect_wav_pcm_codec(wav_path: Path) -> str:
+    """Return optimal lossless QuickTime PCM codec ('pcm_s16le', 'pcm_s24le', or 'pcm_f32le') for a WAV sidecar."""
+    try:
+        with wav_path.open("rb") as f:
+            hdr = f.read(64)
+        idx = hdr.find(b"fmt ")
+        if idx >= 0 and idx + 24 <= len(hdr):
+            kind, _ch, _rate, _br, _blk, bits = struct.unpack_from("<HHIIHH", hdr, idx + 8)
+            if kind == 3 and bits == 32:
+                return "pcm_f32le"
+            if bits == 24:
+                return "pcm_s24le"
+    except Exception:
+        pass
+    return "pcm_s16le"
 
 
 def cmd_render(args):
@@ -469,7 +537,7 @@ def cmd_render(args):
 
     t0 = time.monotonic()
     ext_meta = stock_video.decode_metadata(args.metadata_file.read_bytes()) if args.metadata_file else None
-    hdr, cals, gain_maps = _scan_clip_frame_calibrations(args.clip, ext_meta, args.recover)
+    hdr, cals, gain_maps, warp_planes = _scan_clip_frame_calibrations(args.clip, ext_meta, args.recover)
     if not cals:
         raise RuntimeError("No readable frames in clip")
     fps = max(1, round(hdr["fps_num"] / hdr["fps_den"]))
@@ -501,9 +569,18 @@ def cmd_render(args):
             for phase, rows, cols, vals in gain_maps:
                 v_str = " ".join(f"{float(v):.6f}" for v in vals)
                 sf.write(f"GAINMAP {phase} {rows} {cols} {v_str}\n")
-        for black, white, wb, m in cals:
+        if not args.no_ca:
+            for pl, cx, cy, kr0, kr1, kr2, kr3, kt0, kt1 in warp_planes:
+                sf.write(
+                    f"WARP {pl} {cx:.7f} {cy:.7f} "
+                    f"{kr0:.8f} {kr1:.8f} {kr2:.8f} {kr3:.8f} {kt0:.8f} {kt1:.8f}\n"
+                )
+        for black, white, wb, m, noise_s, noise_o in cals:
             m_flat = " ".join(f"{float(v):.7f}" for v in m.reshape(-1))
-            sf.write(f"FRAME {black:.4f} {white:.4f} {float(wb[0]):.6f} {float(wb[1]):.6f} {float(wb[2]):.6f} {m_flat}\n")
+            sf.write(
+                f"FRAME {black:.4f} {white:.4f} {float(wb[0]):.6f} {float(wb[1]):.6f} {float(wb[2]):.6f} "
+                f"{m_flat} {noise_s:.8e} {noise_o:.8e}\n"
+            )
 
     try:
         pipe_cmd = [
@@ -512,12 +589,26 @@ def cmd_render(args):
             "--spec", str(spec_file),
             "--demosaic", str(args.demosaic),
             "--dpc", "off" if args.no_dpc else "on",
+            "--ca-correct", "off" if args.no_ca else "on",
+            "--temporal-denoise", str(args.temporal_denoise),
+            "--temporal-strength", f"{float(args.temporal_strength):.4f}",
             "--threads", str(args.threads),
         ]
         if args.recover:
             pipe_cmd.append("--recover")
 
-        wav_sidecar = args.audio or Path(str(args.clip) + ".wav")
+        wav_sidecar = None
+        if not args.no_audio:
+            if args.audio:
+                if not args.audio.is_file():
+                    raise FileNotFoundError(f"Audio file not found: {args.audio}")
+                wav_sidecar = args.audio
+            else:
+                for cand in (args.clip.with_suffix(".wav"), Path(str(args.clip) + ".wav")):
+                    if cand.is_file():
+                        wav_sidecar = cand
+                        break
+
         ff_cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb48le",
@@ -525,14 +616,17 @@ def cmd_render(args):
             "-r", str(fps),
             "-i", "pipe:0",
         ]
-        has_audio = wav_sidecar and wav_sidecar.is_file()
+        has_audio = wav_sidecar is not None and wav_sidecar.is_file()
+        pcm_codec = None
         if has_audio:
-            sync_json = Path(str(args.clip) + ".audio_sync.json")
-            if sync_json.is_file():
-                sdata = json.loads(sync_json.read_text())
-                lead_s = float(sdata.get("video_minus_audio_offset_ms", 0.0)) / 1000.0
-                if abs(lead_s) > 0.002:
-                    ff_cmd += ["-ss", f"{max(0.0, lead_s):.4f}"]
+            pcm_codec = _detect_wav_pcm_codec(wav_sidecar)
+            for sync_cand in (Path(str(args.clip) + ".audio_sync.json"), args.clip.with_suffix(".audio_sync.json")):
+                if sync_cand.is_file():
+                    sdata = json.loads(sync_cand.read_text())
+                    lead_s = float(sdata.get("video_minus_audio_offset_ms", 0.0)) / 1000.0
+                    if abs(lead_s) > 0.002:
+                        ff_cmd += ["-ss", f"{max(0.0, lead_s):.4f}"]
+                    break
             ff_cmd += ["-i", str(wav_sidecar)]
 
         ff_cmd += [
@@ -540,7 +634,7 @@ def cmd_render(args):
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
         ]
         if has_audio:
-            ff_cmd += ["-c:a", "pcm_s16le", "-shortest"]
+            ff_cmd += ["-c:a", pcm_codec, "-shortest"]
         ff_cmd += ["-movflags", "+faststart", str(args.output)]
 
         p_src = subprocess.Popen(pipe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -564,6 +658,8 @@ def cmd_render(args):
         "engine": "gpr_render_pipe_cpp",
         "demosaic": args.demosaic,
         "defect_pixel_correction": not args.no_dpc,
+        "lateral_ca_correction": bool(warp_planes) and not args.no_ca,
+        "temporal_denoise": args.temporal_denoise,
         "gain_map_planes": len(gain_maps) if not args.no_shading else 0,
         "clip": str(args.clip),
         "output": str(args.output),
@@ -575,6 +671,7 @@ def cmd_render(args):
         "look_name": look["name"],
         "look_sha256": stock_look.recipe_sha256(look),
         "audio_muxed": bool(has_audio),
+        "audio_codec": pcm_codec,
         "bytes": args.output.stat().st_size,
     }, indent=2))
 
@@ -618,6 +715,7 @@ def main():
     r.add_argument("--source-metadata", type=Path, help="Optional per-frame calibration JSON for fixture replay")
     r.add_argument("--clip-metadata", type=Path, help="Optional clip metadata JSON")
     r.add_argument("--camera-profile", type=Path, help="Optional gpr.camera_profile.v1 JSON for calibrated sensor/lens tags")
+    r.add_argument("--cinepi-redis", default="", help="Optional CinePi Redis endpoint (e.g. 127.0.0.1:6379) for GPIO/OLED sync")
     r.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON to embed in clip metadata")
     r.add_argument("--paced", action="store_true")
     r.add_argument("--capture-bin", type=Path)
@@ -640,6 +738,7 @@ def main():
     lv.add_argument("--prefer-16bit", action="store_true")
     lv.add_argument("--clip-metadata", type=Path)
     lv.add_argument("--camera-profile", type=Path, help="Optional gpr.camera_profile.v1 JSON for calibrated sensor/lens tags")
+    lv.add_argument("--cinepi-redis", default="", help="Optional CinePi Redis endpoint (e.g. 127.0.0.1:6379) for GPIO/OLED sync")
     lv.add_argument("--look", type=Path)
     lv.add_argument("--libcamera-bin", type=Path)
 
@@ -681,10 +780,16 @@ def main():
     ren.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON (overrides embedded clip look)")
     ren.add_argument("--metadata-file", type=Path)
     ren.add_argument("--audio", type=Path, help="Optional WAV audio file (auto-detected if <clip>.wav exists)")
+    ren.add_argument("--no-audio", action="store_true", help="Do not auto-mux companion WAV audio sidecar")
     ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
+    ren.add_argument("--temporal-denoise", choices=("off", "3f", "5f"), default="off",
+                     help="Physics-guided DNG NoiseProfile (51041) Bayer temporal Wiener filter ('off', '3f', or '5f')")
+    ren.add_argument("--temporal-strength", type=float, default=1.0,
+                     help="Multiplier on DNG NoiseProfile variance threshold for temporal denoising (default 1.0)")
     ren.add_argument("--no-dpc", action="store_true", help="Disable Bayer hot/dead defect-pixel suppression")
     ren.add_argument("--no-shading", action="store_true", help="Disable DNG OpcodeList2 GainMap lens-shading")
+    ren.add_argument("--no-ca", action="store_true", help="Disable DNG OpcodeList3 WarpRectilinear lateral-CA correction")
     ren.add_argument("--threads", type=int, default=4)
     ren.add_argument("--recover", action="store_true")
     ren.add_argument("--render-pipe-bin", type=Path)
@@ -707,6 +812,8 @@ def main():
     cff.add_argument("--black-level", type=float, default=256.0)
     cff.add_argument("--grid-rows", type=int, default=16)
     cff.add_argument("--grid-cols", type=int, default=16)
+    cff.add_argument("--flat-mode", choices=("radial", "raw"), default="radial",
+                     help="Symmetric tilt-immune optical fit ('radial', default) or direct integrating-sphere grid ('raw')")
     cff.add_argument("--base-metadata", type=Path)
     cff.add_argument("--decoder-bin", type=Path)
     cff.add_argument("--output", type=Path)

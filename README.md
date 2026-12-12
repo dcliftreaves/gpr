@@ -15,8 +15,8 @@ CinemaDNG dumps 1,440 separate files per minute and chokes embedded storage. Eve
 | **License / Royalties** | Open | Closed / royalty-bearing | **Dual Apache-2.0 / MIT (zero royalties)** |
 | **Real-Time on Pi 5 (IMX477)** | Chokes storage/CPU | Unavailable | **24–50 fps `VC-5` / `AN02` / `AN01` / `BL01` (0 overruns)** |
 | **Fidelity Modes** | Uncompressed / slow lossless | Fixed lossy | **4 explicit modes: `VC-5`, `AN02`, `AN01`, `BL01`** |
-| **Look & Post Interop** | External sidecars | Vendor-locked | **Whole-reel virtual CinemaDNG `mount` (`--cfr-sync`) + macOS Finder launcher + ACES 2.0 AMF + Hamilton-Adams ProRes** |
-| **Field Monitoring & Cal** | External recorder | Proprietary | **Phone/browser HUD (`1:1 ZOOM`, shutter angle, `ETTR`, takes download) + DNG 1.4 dark/flat/color/CA calibration** |
+| **Look & Post Interop** | External sidecars | Vendor-locked | **Whole-reel virtual CinemaDNG `mount` (`--cfr-sync`) + macOS Finder launcher + ACES 2.0 AMF + Temporal-Denoised/CA-Corrected ProRes** |
+| **Field Monitoring & CinePi** | External recorder | Proprietary | **Phone HUD (`1:1 ZOOM`, `5-ZONE` tilt/focus, shutter angle, `ETTR`, takes download) + native CinePi Redis / C++ `GvidRawSink`** |
 
 ### Four Explicit Operating Points (Same Container)
 Measured on **Raspberry Pi 5** (`aarch64` Cortex-A76, live Sony IMX477 12-bit RAW + 4K12 replay):
@@ -56,18 +56,20 @@ python3 tools/gpr_cam.py recover cut_shot.gvid recovered.gvid
 python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
-# 5. Stream-render a calibrated ProRes 422 HQ master via C++ gpr_render_pipe
-#    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + DNG GainMap flat-fielding)
-python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --look look.json
+# 5. Stream-render a calibrated ProRes 422 HQ + synced PCM audio master via C++ gpr_render_pipe
+#    (Hamilton-Adams demosaic + DNG NoiseProfile 51041 5-frame Bayer temporal Wiener denoiser + OpcodeList3 lateral-CA + GainMap)
+python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --temporal-denoise 5f --look look.json
 
-# 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, 4-phase GainMap, Dual-Illuminant ColorChecker, lateral CA)
+# 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, tilt-immune radial GainMap, Dual-Illuminant ColorChecker, lateral CA)
 python3 tools/gpr_cam.py calibrate compile-profile --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --output imx477_16mm_profile.json
 ```
 
 ---
 
-## Raspberry Pi HQ Camera (IMX477) Setup
-Ordered a **Raspberry Pi HQ Camera**? Follow the step-by-step **[Pi HQ Camera Quickstart](docs/stock-pi-hq-quickstart.md)** to install `libcamera-dev`, build `gpr_libcamera_app`, and record your first real 24 fps single-file RAW video on Pi 5.
+## Raspberry Pi HQ Camera (IMX477) & CinePi Setup
+Ordered a **Raspberry Pi HQ Camera** or building a **CinePi** rig?
+- **One-Command Pi 5 Installer & `.deb` Builder:** Run `./tools/install_pi_hq.sh` (or `./tools/install_pi_hq.sh --build-deb --cinepi-redis 127.0.0.1:6379`) on Raspberry Pi OS Bookworm to install `gpr_libcamera_app`, `gpr-cam`, and the boot-time `:8080` Cinema Monitor service.
+- Follow the **[Pi HQ Camera Quickstart](docs/stock-pi-hq-quickstart.md)** and **[CinePi Integration Guide](docs/stock-cinepi-integration.md)** (`--cinepi-redis` GPIO/OLED bridge & `<gpr/gpr_cinepi_sink.hpp>` C++ sink).
 
 ---
 
