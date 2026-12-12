@@ -174,7 +174,7 @@ def main():
         shutil.copytree(root/'tools/ffmpeg_stock',src/'tools/ffmpeg_stock',ignore=shutil.ignore_patterns('__pycache__'))
         (src/'source/app').mkdir(parents=True)
         shutil.copy2(root/'source/app/gpr_mov.cpp',src/'source/app/gpr_mov.cpp')
-        for helper_name in ('gpr_render.m', 'gpr_prores.m', 'gpr_render_pipe.cpp'):
+        for helper_name in ('gpr_render.m', 'gpr_prores.m', 'gpr_render_pipe.cpp', 'gpr_lj92_decode.cpp'):
             shutil.copy2(root/'source/app'/helper_name, src/'source/app'/helper_name)
         components = ['common', 'vc5_common', 'gpr_video']
         if encoder: components.append('vc5_encoder')
