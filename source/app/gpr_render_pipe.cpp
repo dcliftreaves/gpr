@@ -528,15 +528,30 @@ static inline void grade_pixel_to_rgb48(float R, float G, float B,
     float lb = clampf(mw[6] * R + mw[7] * G + mw[8] * B, 0.0f, 16.0f);
 
     if (look.highlight_recovery) {
-        /* Reconstruct single-channel sensor clips toward neutral white to eliminate magenta/cyan highlights */
-        float s_max = std::max(R, std::max(G, B));
-        if (s_max > 0.92f) {
-            float u = clampf((s_max - 0.92f) / 0.08f, 0.0f, 1.0f);
-            float t = u * u * (3.0f - 2.0f * u);
+        /* Channel-selective highlight reconstruction:
+         * Only channels that actually clipped in sensor space (0.90..0.99) are lifted toward
+         * the unclipped WB peak `hi`, eliminating magenta/cyan cast on blown neutral/skin
+         * highlights while preserving natural chroma on saturated single-channel highlights
+         * (e.g. sunlit foliage). When >=2 channels clip, add a smooth neutral shoulder blend. */
+        auto sstep = [](float v) -> float {
+            float u = clampf((v - 0.90f) * (1.0f / 0.09f), 0.0f, 1.0f);
+            return u * u * (3.0f - 2.0f * u);
+        };
+        float cr_c = sstep(R), cg_c = sstep(G), cb_c = sstep(B);
+        if (cr_c > 0.0f || cg_c > 0.0f || cb_c > 0.0f) {
             float hi = std::max(lr, std::max(lg, lb));
-            lr += t * (hi - lr);
-            lg += t * (hi - lg);
-            lb += t * (hi - lb);
+            lr += cr_c * (hi - lr);
+            lg += cg_c * (hi - lg);
+            lb += cb_c * (hi - lb);
+            /* Second-largest sensor channel detects multi-channel blow-out -> smooth neutral blend */
+            float s_mid = (R + G + B) - std::max(R, std::max(G, B)) - std::min(R, std::min(G, B));
+            float m_blend = sstep(s_mid) * 0.65f;
+            if (m_blend > 0.0f) {
+                float lum = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                lr += m_blend * (lum - lr);
+                lg += m_blend * (lum - lg);
+                lb += m_blend * (lum - lb);
+            }
         }
     }
 
