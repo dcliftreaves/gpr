@@ -324,10 +324,175 @@ static uint32_t scan_highest_take_index(const char *dir_path) {
     return max_idx;
 }
 
+struct LoadedCameraProfile {
+    bool active = false;
+    std::string name;
+    bool has_black4 = false;
+    float black4[4] = {256.0f, 256.0f, 256.0f, 256.0f};
+    std::vector<int> override_codes;
+    std::vector<std::string> raw_tag_json_objects;
+
+    bool overrides(int code) const {
+        for (int c : override_codes) if (c == code) return true;
+        return false;
+    }
+};
+
+static bool load_camera_profile_json(const std::string &path, LoadedCameraProfile *out) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string txt;
+    char buf[4096];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) txt.append(buf, n);
+    std::fclose(f);
+    if (txt.find("\"gpr.camera_profile.v1\"") == std::string::npos) return false;
+
+    LoadedCameraProfile p{};
+    p.active = true;
+    size_t np = txt.find("\"profile_name\"");
+    if (np != std::string::npos) {
+        size_t q1 = txt.find('"', txt.find(':', np) + 1);
+        size_t q2 = (q1 != std::string::npos) ? txt.find('"', q1 + 1) : std::string::npos;
+        if (q1 != std::string::npos && q2 != std::string::npos) p.name = txt.substr(q1 + 1, q2 - q1 - 1);
+    }
+    size_t bp = txt.find("\"black_level_4\"");
+    if (bp != std::string::npos) {
+        size_t lb = txt.find('[', bp);
+        if (lb != std::string::npos) {
+            float b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+            if (std::sscanf(txt.c_str() + lb + 1, "%f , %f , %f , %f", &b0, &b1, &b2, &b3) == 4) {
+                p.has_black4 = true;
+                p.black4[0] = b0; p.black4[1] = b1; p.black4[2] = b2; p.black4[3] = b3;
+            }
+        }
+    }
+    size_t ep = txt.find("\"extra_dng_tags\"");
+    if (ep != std::string::npos) {
+        size_t arr0 = txt.find('[', ep);
+        if (arr0 != std::string::npos) {
+            int depth = 0;
+            size_t obj_start = std::string::npos;
+            bool in_str = false;
+            for (size_t i = arr0 + 1; i < txt.size(); ++i) {
+                char c = txt[i];
+                if (c == '"' && (i == 0 || txt[i - 1] != '\\')) in_str = !in_str;
+                if (in_str) continue;
+                if (c == '{') {
+                    if (depth == 0) obj_start = i;
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0 && obj_start != std::string::npos) {
+                        std::string obj = txt.substr(obj_start, i - obj_start + 1);
+                        size_t cp = obj.find("\"code\"");
+                        if (cp != std::string::npos) {
+                            size_t col = obj.find(':', cp);
+                            if (col != std::string::npos) {
+                                int code = (int)std::strtol(obj.c_str() + col + 1, nullptr, 10);
+                                if (code > 0) {
+                                    p.override_codes.push_back(code);
+                                    p.raw_tag_json_objects.push_back(obj);
+                                }
+                            }
+                        }
+                        obj_start = std::string::npos;
+                    }
+                } else if (c == ']' && depth == 0) {
+                    break;
+                }
+            }
+        }
+    }
+    *out = std::move(p);
+    return true;
+}
+
+static void crop_raw_center_1to1_rgb888(const uint8_t *raw_base, uint32_t raw_stride,
+                                        uint32_t raw_w, uint32_t raw_h,
+                                        bool packed_csi2p, bool shift_16_to_12,
+                                        uint32_t sample_bits, const char cfa[4],
+                                        uint32_t black_adu, float cgr, float cgb,
+                                        uint32_t *out_w, uint32_t *out_h,
+                                        std::vector<uint8_t> *out_rgb) {
+    const uint32_t cw = std::min(640U, raw_w & ~1U);
+    const uint32_t ch = std::min(480U, raw_h & ~1U);
+    const uint32_t x0 = ((raw_w - cw) / 2U) & ~1U;
+    const uint32_t y0 = ((raw_h - ch) / 2U) & ~1U;
+    *out_w = cw;
+    *out_h = ch;
+    out_rgb->resize((size_t)cw * ch * 3U);
+
+    int ry = 0, rx = 0, by = 1, bx = 1;
+    if (std::memcmp(cfa, "BGGR", 4) == 0) { by = 0; bx = 0; ry = 1; rx = 1; }
+    else if (std::memcmp(cfa, "GRBG", 4) == 0) { ry = 0; rx = 1; by = 1; bx = 0; }
+    else if (std::memcmp(cfa, "GBRG", 4) == 0) { by = 0; bx = 1; ry = 1; rx = 0; }
+
+    const float white_f = (float)((1U << sample_bits) - 1U);
+    const float inv_span = 1.0f / std::max(1.0f, white_f - (float)black_adu);
+    const float wr = (cgr > 0.1f && cgr < 16.0f) ? cgr : 2.0f;
+    const float wb = (cgb > 0.1f && cgb < 16.0f) ? cgb : 1.8f;
+
+    auto read_px = [&](uint32_t y, uint32_t x) -> float {
+        const uint8_t *row = raw_base + (size_t)y * raw_stride;
+        uint16_t v = 0;
+        if (packed_csi2p) {
+            size_t g = x >> 1;
+            const uint8_t *p = row + g * 3U;
+            v = (x & 1U) ? (((uint16_t)p[1] << 4) | ((p[2] >> 4) & 0x0FU))
+                         : (((uint16_t)p[0] << 4) | (p[2] & 0x0FU));
+        } else {
+            std::memcpy(&v, row + (size_t)x * 2U, 2);
+            if (shift_16_to_12) v >>= 4;
+        }
+        float lin = ((float)v - (float)black_adu) * inv_span;
+        return lin < 0.0f ? 0.0f : (lin > 1.0f ? 1.0f : lin);
+    };
+
+    for (uint32_t dy = 0; dy < ch; ++dy) {
+        const uint32_t y = y0 + dy;
+        const uint32_t ym1 = (y > 0) ? (y - 1U) : y;
+        const uint32_t yp1 = (y + 1U < raw_h) ? (y + 1U) : y;
+        const int ypar = (int)(y & 1U);
+        uint8_t *dst = out_rgb->data() + (size_t)dy * cw * 3U;
+        for (uint32_t dx = 0; dx < cw; ++dx) {
+            const uint32_t x = x0 + dx;
+            const uint32_t xm1 = (x > 0) ? (x - 1U) : x;
+            const uint32_t xp1 = (x + 1U < raw_w) ? (x + 1U) : x;
+            const int xpar = (int)(x & 1U);
+            float R = 0.0f, G = 0.0f, B = 0.0f;
+            float c = read_px(y, x);
+            if (ypar == ry && xpar == rx) {
+                R = c;
+                G = 0.25f * (read_px(ym1, x) + read_px(yp1, x) + read_px(y, xm1) + read_px(y, xp1));
+                B = 0.25f * (read_px(ym1, xm1) + read_px(ym1, xp1) + read_px(yp1, xm1) + read_px(yp1, xp1));
+            } else if (ypar == by && xpar == bx) {
+                B = c;
+                G = 0.25f * (read_px(ym1, x) + read_px(yp1, x) + read_px(y, xm1) + read_px(y, xp1));
+                R = 0.25f * (read_px(ym1, xm1) + read_px(ym1, xp1) + read_px(yp1, xm1) + read_px(yp1, xp1));
+            } else if (ypar == ry) {
+                G = c;
+                R = 0.5f * (read_px(y, xm1) + read_px(y, xp1));
+                B = 0.5f * (read_px(ym1, x) + read_px(yp1, x));
+            } else {
+                G = c;
+                R = 0.5f * (read_px(ym1, x) + read_px(yp1, x));
+                B = 0.5f * (read_px(y, xm1) + read_px(y, xp1));
+            }
+            R = std::sqrt(std::min(1.0f, R * wr));
+            G = std::sqrt(std::min(1.0f, G));
+            B = std::sqrt(std::min(1.0f, B * wb));
+            dst[dx * 3U + 0] = (uint8_t)std::lround(R * 255.0f);
+            dst[dx * 3U + 1] = (uint8_t)std::lround(G * 255.0f);
+            dst[dx * 3U + 2] = (uint8_t)std::lround(B * 255.0f);
+        }
+    }
+}
+
 static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint32_t sample_bits,
                                           const char *cfa, const gpr_anscombe_params &ap,
                                           float gain_r, float gain_b,
-                                          const std::string &lens_shading_tag) {
+                                          const std::string &lens_shading_tag,
+                                          const LoadedCameraProfile &cam_prof) {
     std::vector<std::string> tags;
     const char make[] = "Raspberry Pi";
     const char model[] = "Raspberry Pi HQ Camera IMX477";
@@ -350,27 +515,40 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
     for (int i = 0; i < 4; ++i) cfa_pat[i] = (cfa[i] == 'R') ? 0 : ((cfa[i] == 'G') ? 1 : 2);
     tags.push_back(pack_tiff_record(33422, 1, 4, cfa_pat, 4));
 
-    uint8_t bl_dim[4]; put_u16_le(bl_dim, 1); put_u16_le(bl_dim + 2, 1);
-    tags.push_back(pack_tiff_record(50713, 3, 2, bl_dim, 4));
-
-    uint8_t bl_val[4]; put_u32_le(bl_val, ap.black_level);
-    tags.push_back(pack_tiff_record(50714, 4, 1, bl_val, 4));
+    if (cam_prof.has_black4) {
+        uint8_t bl_dim[4]; put_u16_le(bl_dim, 2); put_u16_le(bl_dim + 2, 2);
+        tags.push_back(pack_tiff_record(50713, 3, 2, bl_dim, 4));
+        uint8_t bl_rat[32];
+        for (int i = 0; i < 4; ++i) {
+            uint32_t num = (uint32_t)std::max(0L, std::lround(cam_prof.black4[i] * 100.0f));
+            put_u32_le(bl_rat + i * 8, num);
+            put_u32_le(bl_rat + i * 8 + 4, 100U);
+        }
+        tags.push_back(pack_tiff_record(50714, 5, 4, bl_rat, 32));
+    } else {
+        uint8_t bl_dim[4]; put_u16_le(bl_dim, 1); put_u16_le(bl_dim + 2, 1);
+        tags.push_back(pack_tiff_record(50713, 3, 2, bl_dim, 4));
+        uint8_t bl_val[4]; put_u32_le(bl_val, ap.black_level);
+        tags.push_back(pack_tiff_record(50714, 4, 1, bl_val, 4));
+    }
 
     uint8_t wl_val[4]; put_u32_le(wl_val, ap.white_level);
     tags.push_back(pack_tiff_record(50717, 4, 1, wl_val, 4));
 
-    /* Calibrated Sony IMX477 ColorMatrix1 (XYZ D50 PCS -> CameraRGB, scaled x10000). */
-    const int32_t cm1_num[9] = { 8545, -2891, -708, -3656, 11725, 2219, -592, 1732, 5412 };
-    uint8_t cm1[72];
-    for (int i = 0; i < 9; ++i) {
-        put_i32_le(cm1 + i * 8, cm1_num[i]);
-        put_i32_le(cm1 + i * 8 + 4, 10000);
+    if (!cam_prof.overrides(50721)) {
+        const int32_t cm1_num[9] = { 8545, -2891, -708, -3656, 11725, 2219, -592, 1732, 5412 };
+        uint8_t cm1[72];
+        for (int i = 0; i < 9; ++i) {
+            put_i32_le(cm1 + i * 8, cm1_num[i]);
+            put_i32_le(cm1 + i * 8 + 4, 10000);
+        }
+        tags.push_back(pack_tiff_record(50721, 10, 9, cm1, 72));
     }
-    tags.push_back(pack_tiff_record(50721, 10, 9, cm1, 72));
-    uint8_t ill1[2]; put_u16_le(ill1, 21); /* D65 */
-    tags.push_back(pack_tiff_record(50778, 3, 1, ill1, 2));
+    if (!cam_prof.overrides(50778)) {
+        uint8_t ill1[2]; put_u16_le(ill1, 21); /* D65 */
+        tags.push_back(pack_tiff_record(50778, 3, 1, ill1, 2));
+    }
 
-    /* AsShotNeutral = [1/gain_r, 1.0, 1/gain_b] as RATIONAL (type 5). */
     if (!(gain_r > 0.1f && gain_r < 16.0f)) gain_r = 2.0f;
     if (!(gain_b > 0.1f && gain_b < 16.0f)) gain_b = 1.8f;
     uint8_t asn[24];
@@ -379,9 +557,6 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
     put_u32_le(asn + 16, 10000U); put_u32_le(asn + 20, (uint32_t)std::lround(gain_b * 10000.0f));
     tags.push_back(pack_tiff_record(50728, 5, 3, asn, 24));
 
-    /* DNG 1.4 NoiseProfile (tag 51041, DOUBLE=12, 4 CFA planes x [S, O] = 8 doubles):
-     * Var(x) = S * x + O for normalized x in [0, 1].
-     */
     double span = std::max(1.0, (double)ap.white_level - (double)ap.black_level);
     double dng_s = (double)ap.gain_alpha / span;
     double dng_o = ((double)ap.read_sigma / span) * ((double)ap.read_sigma / span);
@@ -390,8 +565,11 @@ static std::string build_dng_raw_metadata(uint32_t width, uint32_t height, uint3
         put_f64_le(np_bytes + plane * 16, dng_s);
         put_f64_le(np_bytes + plane * 16 + 8, dng_o);
     }
-    if (!lens_shading_tag.empty()) {
+    if (!lens_shading_tag.empty() && !cam_prof.overrides(51009)) {
         tags.push_back(lens_shading_tag);
+    }
+    for (const auto &raw_obj : cam_prof.raw_tag_json_objects) {
+        tags.push_back(raw_obj);
     }
     tags.push_back(pack_tiff_record(51041, 12, 8, np_bytes, 64));
 
@@ -542,9 +720,10 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
   </div>
 </header>
 <main>
-  <div class="vf-wrap">
+  <div class="vf-wrap" onclick="ctrl('zoom',state.focus_zoom?0:1)" title="Tap viewfinder to toggle 1:1 RAW Focus Magnifier">
     <img id="vf" src="/stream.mjpg" alt="Live Viewfinder">
     <div class="guide"></div><div class="cross"></div>
+    <span id="zoomBadge" class="badge" style="display:none;position:absolute;top:10px;left:10px;background:#f59e0b;color:#000">1:1 RAW FOCUS ZOOM</span>
   </div>
   <div class="panel">
     <button id="recBtn" class="recbtn" onclick="toggleRec()">● START RECORDING</button>
@@ -561,19 +740,21 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
       <canvas id="hist" width="256" height="68" style="margin-top:4px"></canvas>
     </div>
     <div class="row">
+      <button id="btnZoom" onclick="ctrl('zoom',state.focus_zoom?0:1)">1:1 ZOOM</button>
       <button id="btnPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAKING</button>
       <button id="btnZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRAS</button>
       <button id="btnAwb" onclick="ctrl('awb_lock',state.awb_locked?0:1)">AWB LOCK</button>
+      <button id="btnEttr" onclick="ctrl('ettr',state.ettr?0:1)">ETTR</button>
     </div>
     <div class="row">
-      <span class="lbl">Shutter</span>
+      <span class="lbl">Angle</span>
       <select id="selShut" onchange="setExposure()">
         <option value="0">Auto AE</option>
-        <option value="20833">1/48s (180°)</option>
-        <option value="16667">1/60s</option>
-        <option value="10000">1/100s</option>
-        <option value="4000">1/250s</option>
-        <option value="41350">1/24s (360°)</option>
+        <option value="a180">180° (Cinema)</option>
+        <option value="a172.8">172.8° (50Hz)</option>
+        <option value="a144">144° (60Hz)</option>
+        <option value="a90">90° (Crisp)</option>
+        <option value="a360">360° (Low-Light)</option>
       </select>
       <span class="lbl">Gain</span>
       <select id="selGain" onchange="setExposure()">
@@ -595,6 +776,10 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
       </select>
     </div>
     <div class="row"><span class="lbl">Frames / Overruns</span><span id="frmTxt" class="val">0 / 0</span></div>
+    <details ontoggle="if(this.open)loadTakes()">
+      <summary class="lbl" style="cursor:pointer">Recorded Takes &amp; Download ▾</summary>
+      <div id="takesList" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:11px;display:flex;flex-direction:column;gap:4px"></div>
+    </details>
   </div>
 </main>
 <script>
@@ -603,10 +788,26 @@ async function ctrl(k,v){
   await fetch(`/control?${k}=${encodeURIComponent(v)}`,{method:'POST'});
   poll();
 }
-function toggleRec(){ ctrl('action', state.recording ? 'stop' : 'start'); }
+function toggleRec(){
+  const wasRec=state.recording;
+  ctrl('action', wasRec ? 'stop' : 'start').then(()=>{ if(wasRec) setTimeout(loadTakes,500); });
+}
 function setExposure(){
-  const s=document.getElementById('selShut').value, g=document.getElementById('selGain').value;
+  let s=document.getElementById('selShut').value;
+  const g=document.getElementById('selGain').value;
+  if(s.startsWith('a')){
+    const deg=parseFloat(s.slice(1)), fps=state.fps||24;
+    s=Math.round((deg/360.0)*(1e6/fps));
+  }
   fetch(`/control?shutter_us=${s}&gain=${g}`,{method:'POST'}).then(poll);
+}
+async function loadTakes(){
+  try{
+    const r=await fetch('/takes'); const arr=await r.json();
+    const box=document.getElementById('takesList');
+    if(!arr.length){ box.textContent='No takes recorded yet.'; return; }
+    box.innerHTML=arr.map(t=>`<div class="row"><a href="/download/${encodeURIComponent(t.name)}" style="color:#60a5fa;text-decoration:none">${t.name}</a><span>${(t.bytes/1048576).toFixed(1)} MB</span></div>`).join('');
+  }catch(e){}
 }
 function drawHist(s){
   const c=document.getElementById('hist'), ctx=c.getContext('2d');
@@ -642,9 +843,12 @@ async function poll(){
     document.getElementById('diskBadge').textContent=`SSD ${gb} GB (~${state.est_minutes_remaining.toFixed(0)}m)`;
     document.getElementById('frmTxt').textContent=`${state.recorded_frames} / ${state.overruns}`;
     document.getElementById('clipName').textContent=state.current_clip||'ready';
+    document.getElementById('btnZoom').className=state.focus_zoom?'on':'';
+    document.getElementById('zoomBadge').style.display=state.focus_zoom?'inline-block':'none';
     document.getElementById('btnPeak').className=state.peaking?'on':'';
     document.getElementById('btnZebra').className=state.zebras?'on':'';
     document.getElementById('btnAwb').className=state.awb_locked?'on':'';
+    document.getElementById('btnEttr').className=state.ettr?'on':'';
     if(!state.recording && document.activeElement!==document.getElementById('selCodec'))
       document.getElementById('selCodec').value=state.codec.toLowerCase();
     const f=state.focus_score||0; if(f>peakFocus) peakFocus=f;
@@ -678,9 +882,11 @@ struct MonitorState {
     uint32_t hist_r[32]{}, hist_g[32]{}, hist_b[32]{};
     float focus_score = 0.0f;
 
+    std::atomic<bool> focus_zoom{false};
     std::atomic<bool> peaking{true};
     std::atomic<bool> zebras{false};
     std::atomic<bool> awb_locked{false};
+    std::atomic<bool> ettr_highlight_safe{false};
     std::atomic<uint32_t> manual_shutter_us{0};
     std::atomic<int32_t> manual_gain_x100{0};
     std::atomic<bool> controls_dirty{false};
@@ -835,6 +1041,7 @@ int main(int argc, char **argv) {
     const char *output_dir = nullptr;
     const char *codec_arg = "an01";
     const char *clip_meta_path = nullptr;
+    const char *camera_profile_path = nullptr;
     const char *audio_device = "";
     uint32_t target_frames = 120;
     uint32_t warmup_frames = 15;
@@ -855,6 +1062,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--output-dir") && i + 1 < argc) output_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--codec") && i + 1 < argc) codec_arg = argv[++i];
         else if (!std::strcmp(argv[i], "--clip-metadata") && i + 1 < argc) clip_meta_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--camera-profile") && i + 1 < argc) camera_profile_path = argv[++i];
         else if (!std::strcmp(argv[i], "--audio-device") && i + 1 < argc) audio_device = argv[++i];
         else if (!std::strcmp(argv[i], "--width") && i + 1 < argc) req_width = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--height") && i + 1 < argc) req_height = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
@@ -878,7 +1086,8 @@ int main(int argc, char **argv) {
                 "usage: gpr_libcamera_app (--output clip.gvid | --live --output-dir /mnt/ssd/takes --http-port 8080)\n"
                 "  [--codec an02|an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
                 "  [--fps 24] [--quality 3] [--queue 12] [--shutter-us 0] [--gain 0.0]\n"
-                "  [--step-sigma 0.50] [--no-lens-shading] [--audio-device plughw:1,0] [--prefer-16bit]\n");
+                "  [--camera-profile imx477_16mm_profile.json] [--step-sigma 0.50] [--no-lens-shading]\n"
+                "  [--audio-device plughw:1,0] [--prefer-16bit]\n");
             return 0;
         }
     }
@@ -1055,6 +1264,13 @@ int main(int argc, char **argv) {
     const std::string lens_shading_tag = embed_lens_shading
         ? build_imx477_lens_shading_tag(camera_id_str, raw_width, raw_height)
         : "";
+    LoadedCameraProfile cam_prof{};
+    std::string prof_try = camera_profile_path ? std::string(camera_profile_path)
+        : (output_dir ? (std::string(output_dir) + "/imx477_16mm_profile.json") : "");
+    if (!prof_try.empty() && load_camera_profile_json(prof_try, &cam_prof)) {
+        std::fprintf(stderr, "gpr_libcamera_app: loaded calibrated camera profile '%s' (%zu extra DNG tags)\n",
+                     cam_prof.name.c_str(), cam_prof.raw_tag_json_objects.size());
+    }
 
     /* Active take state (protected by take_mu). */
     std::mutex take_mu;
@@ -1252,17 +1468,21 @@ int main(int argc, char **argv) {
                                 }
                             } else if (uri.rfind("/control", 0) == 0) {
                                 std::string act = query_param(uri, "action");
+                                std::string zm = query_param(uri, "zoom");
                                 std::string pk = query_param(uri, "peaking");
                                 std::string zb = query_param(uri, "zebras");
                                 std::string aw = query_param(uri, "awb_lock");
+                                std::string et = query_param(uri, "ettr");
                                 std::string sh = query_param(uri, "shutter_us");
                                 std::string gn = query_param(uri, "gain");
                                 std::string cd = query_param(uri, "codec");
                                 std::string qt = query_param(uri, "quit");
 
+                                if (!zm.empty()) mon.focus_zoom.store(zm != "0");
                                 if (!pk.empty()) mon.peaking.store(pk != "0");
                                 if (!zb.empty()) mon.zebras.store(zb != "0");
                                 if (!aw.empty()) { mon.awb_locked.store(aw != "0"); mon.controls_dirty.store(true); }
+                                if (!et.empty()) { mon.ettr_highlight_safe.store(et != "0"); mon.controls_dirty.store(true); }
                                 if (!sh.empty()) { mon.manual_shutter_us.store((uint32_t)std::strtoul(sh.c_str(), nullptr, 10)); mon.controls_dirty.store(true); }
                                 if (!gn.empty()) { mon.manual_gain_x100.store((int32_t)std::lround(std::strtof(gn.c_str(), nullptr) * 100.0f)); mon.controls_dirty.store(true); }
                                 if (!cd.empty() && !mon.is_recording.load()) {
@@ -1351,7 +1571,8 @@ int main(int argc, char **argv) {
                                     "\"width\":%u,\"height\":%u,\"sample_bits\":%u,\"fps\":%u,"
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
-                                    "\"focus_score\":%.2f,\"peaking\":%s,\"zebras\":%s,\"awb_locked\":%s,"
+                                    "\"focus_score\":%.2f,\"focus_zoom\":%s,\"peaking\":%s,\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
+                                    "\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
                                     cstr.c_str(), cname.c_str(),
@@ -1359,9 +1580,12 @@ int main(int argc, char **argv) {
                                     (unsigned long long)rec_f, (unsigned long long)ovr_f,
                                     (long long)atomic_exposure_us.load(), (double)atomic_gain.load(),
                                     (int)atomic_colour_temp_k.load(), (double)focus_val,
+                                    mon.focus_zoom.load() ? "true" : "false",
                                     mon.peaking.load() ? "true" : "false",
                                     mon.zebras.load() ? "true" : "false",
                                     mon.awb_locked.load() ? "true" : "false",
+                                    mon.ettr_highlight_safe.load() ? "true" : "false",
+                                    cam_prof.active ? cam_prof.name.c_str() : "",
                                     (unsigned long long)free_b, est_min);
                                 std::string full_json = std::string(body, (size_t)blen) +
                                     "\"hist_r\":" + arr32(hr) + ",\"hist_g\":" + arr32(hg) +
@@ -1372,6 +1596,62 @@ int main(int argc, char **argv) {
                                     "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", full_json.size());
                                 send_all(cfd, hdr, (size_t)hlen);
                                 send_all(cfd, full_json.data(), full_json.size());
+                            } else if (live_daemon && uri.rfind("/takes", 0) == 0) {
+                                std::vector<std::pair<std::string, uint64_t>> list;
+                                if (DIR *d = ::opendir(output_dir)) {
+                                    while (struct dirent *ent = ::readdir(d)) {
+                                        std::string nm = ent->d_name;
+                                        if (nm.size() > 5 && nm.substr(nm.size() - 5) == ".gvid") {
+                                            struct stat st{};
+                                            std::string fp = std::string(output_dir) + "/" + nm;
+                                            if (::stat(fp.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                                                list.emplace_back(nm, (uint64_t)st.st_size);
+                                            }
+                                        }
+                                    }
+                                    ::closedir(d);
+                                }
+                                std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                                std::string js = "[";
+                                for (size_t i = 0; i < list.size(); ++i) {
+                                    if (i) js += ",";
+                                    js += "{\"name\":\"" + list[i].first + "\",\"bytes\":" + std::to_string(list[i].second) + "}";
+                                }
+                                js += "]";
+                                char hdr[256];
+                                int hlen = std::snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                    "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", js.size());
+                                send_all(cfd, hdr, (size_t)hlen);
+                                send_all(cfd, js.data(), js.size());
+                            } else if (live_daemon && uri.rfind("/download/", 0) == 0) {
+                                std::string fn = uri.substr(10);
+                                auto qpos = fn.find('?');
+                                if (qpos != std::string::npos) fn.resize(qpos);
+                                struct stat st{};
+                                std::string fp = std::string(output_dir) + "/" + fn;
+                                if (fn.empty() || fn.find('/') != std::string::npos || fn.find("..") != std::string::npos ||
+                                    ::stat(fp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                                    const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                                    send_all(cfd, nf, std::strlen(nf));
+                                } else {
+                                    int dfd = ::open(fp.c_str(), O_RDONLY);
+                                    if (dfd >= 0) {
+                                        char hdr[512];
+                                        int hlen = std::snprintf(hdr, sizeof(hdr),
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                                            "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                                            "Content-Length: %llu\r\n\r\n",
+                                            fn.c_str(), (unsigned long long)st.st_size);
+                                        if (send_all(cfd, hdr, (size_t)hlen)) {
+                                            std::vector<uint8_t> chunk(262144);
+                                            while (ssize_t nr_d = ::read(dfd, chunk.data(), chunk.size())) {
+                                                if (nr_d <= 0 || !send_all(cfd, chunk.data(), (size_t)nr_d)) break;
+                                            }
+                                        }
+                                        ::close(dfd);
+                                    }
+                                }
                             } else {
                                 const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                                 send_all(cfd, nf, std::strlen(nf));
@@ -1416,28 +1696,56 @@ int main(int argc, char **argv) {
         uint32_t black_adu = (output_sample_bits == 16) ? black_16 : (black_16 >> (16 - output_sample_bits));
 
         /* Push every 3rd viewfinder frame (~8 fps) to the non-blocking JPEG monitor worker. */
-        if (listen_fd >= 0 && vf_stream && (seq_idx % 3U == 0U)) {
-            auto vit = request->buffers().find(vf_stream);
-            if (vit != request->buffers().end()) {
-                const auto &vp = vit->second->planes()[0];
-                size_t vlen = vp.offset + vp.length;
-                void *vaddr = ::mmap(nullptr, vlen, PROT_READ, MAP_SHARED, vp.fd.get(), 0);
-                if (vaddr != MAP_FAILED) {
-                    const uint8_t *vbase = static_cast<const uint8_t *>(vaddr) + vp.offset;
-                    size_t copy_bytes = std::min((size_t)vp.length, (size_t)vf_stride * vf_height);
-                    {
+        if (listen_fd >= 0 && (seq_idx % 3U == 0U)) {
+            if (mon.focus_zoom.load()) {
+                auto rit = request->buffers().find(raw_stream);
+                if (rit != request->buffers().end()) {
+                    const auto &rp = rit->second->planes()[0];
+                    size_t rlen = rp.offset + rp.length;
+                    void *raddr = ::mmap(nullptr, rlen, PROT_READ, MAP_SHARED, rp.fd.get(), 0);
+                    if (raddr != MAP_FAILED) {
                         std::unique_lock<std::mutex> vlk(mon.vf_mu, std::try_to_lock);
                         if (vlk.owns_lock()) {
-                            mon.vf_width = vf_width;
-                            mon.vf_height = vf_height;
-                            mon.vf_stride = vf_stride;
-                            mon.vf_format = vf_pf_str;
-                            mon.raw_vf.assign(vbase, vbase + copy_bytes);
+                            uint32_t zw = 0, zh = 0;
+                            crop_raw_center_1to1_rgb888(
+                                static_cast<const uint8_t *>(raddr) + rp.offset,
+                                raw_stride, raw_width, raw_height,
+                                mapped.packed_csi2p, shift_16_to_12,
+                                output_sample_bits, mapped.cfa,
+                                black_adu, cgr, cgb, &zw, &zh, &mon.raw_vf);
+                            mon.vf_width = zw;
+                            mon.vf_height = zh;
+                            mon.vf_stride = zw * 3U;
+                            mon.vf_format = "RGB888";
                             mon.vf_seq++;
                             mon.vf_cv.notify_one();
                         }
+                        ::munmap(raddr, rlen);
                     }
-                    ::munmap(vaddr, vlen);
+                }
+            } else if (vf_stream) {
+                auto vit = request->buffers().find(vf_stream);
+                if (vit != request->buffers().end()) {
+                    const auto &vp = vit->second->planes()[0];
+                    size_t vlen = vp.offset + vp.length;
+                    void *vaddr = ::mmap(nullptr, vlen, PROT_READ, MAP_SHARED, vp.fd.get(), 0);
+                    if (vaddr != MAP_FAILED) {
+                        const uint8_t *vbase = static_cast<const uint8_t *>(vaddr) + vp.offset;
+                        size_t copy_bytes = std::min((size_t)vp.length, (size_t)vf_stride * vf_height);
+                        {
+                            std::unique_lock<std::mutex> vlk(mon.vf_mu, std::try_to_lock);
+                            if (vlk.owns_lock()) {
+                                mon.vf_width = vf_width;
+                                mon.vf_height = vf_height;
+                                mon.vf_stride = vf_stride;
+                                mon.vf_format = vf_pf_str;
+                                mon.raw_vf.assign(vbase, vbase + copy_bytes);
+                                mon.vf_seq++;
+                                mon.vf_cv.notify_one();
+                            }
+                        }
+                        ::munmap(vaddr, vlen);
+                    }
                 }
             }
         }
@@ -1463,7 +1771,7 @@ int main(int argc, char **argv) {
                         last_anscombe = ap;
 
                         std::string dng_meta = build_dng_raw_metadata(
-                            raw_width, raw_height, output_sample_bits, mapped.cfa, ap, cgr, cgb, lens_shading_tag);
+                            raw_width, raw_height, output_sample_bits, mapped.cfa, ap, cgr, cgb, lens_shading_tag, cam_prof);
                         char hdr_json[440];
                         std::snprintf(hdr_json, sizeof(hdr_json),
                             "{\"sensor_sequence\":%u,\"sensor_timestamp_ns\":%llu,\"exposure_us\":%lld,"
@@ -1519,6 +1827,8 @@ int main(int argc, char **argv) {
             int32_t gn_x100 = mon.manual_gain_x100.load();
             if (sh_u == 0 && gn_x100 == 0) {
                 request->controls().set(libcamera::controls::AeEnable, true);
+                request->controls().set(libcamera::controls::ExposureValue,
+                                        mon.ettr_highlight_safe.load() ? -0.7f : 0.0f);
             } else {
                 request->controls().set(libcamera::controls::AeEnable, false);
                 if (sh_u > 0) request->controls().set(libcamera::controls::ExposureTime, (int32_t)sh_u);

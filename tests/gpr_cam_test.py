@@ -554,6 +554,240 @@ class GprCamTest(unittest.TestCase):
             self.assertLess(ratio_unshaded, 0.65)
             self.assertAlmostEqual(ratio_shaded, 1.0, delta=0.03)
 
+    def test_whole_reel_virtual_mount_and_cfr_drop_padding(self):
+        """Verify Whole-Reel multi-take virtual CinemaDNG mounting and pts_ns dropped-frame CFR padding."""
+        import zlib
+        import stock_video
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reel_dir = root / "takes"
+            reel_dir.mkdir()
+            w, h, bits = 64, 48, 12
+            raw0 = np.full((h, w), 900, dtype=np.uint16)
+            raw1 = np.full((h, w), 1800, dtype=np.uint16)
+            raw0_p, raw1_p = root / "r0.raw", root / "r1.raw"
+            raw0.tofile(raw0_p)
+            raw1.tofile(raw1_p)
+            meta_p = root / "cal.json"
+            meta_p.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            take1 = reel_dir / "take_001.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(raw0_p), "--source-metadata", str(meta_p),
+                "--output", str(take1), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+            Path(str(take1) + ".wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+
+            # Build take_002 with a 3-frame pts_ns jump (simulating 2 dropped sensor frames at 24fps!)
+            base2 = root / "base2.gvid"
+            subprocess.run([
+                str(args.capture), "--input", str(raw0_p), "--input", str(raw1_p),
+                "--source-metadata", str(meta_p), "--source-metadata", str(meta_p),
+                "--output", str(base2), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps-num", "24", "--fps-den", "1",
+                "--workspace-mib", "0",
+            ], check=True, capture_output=True, text=True)
+
+            with base2.open("rb") as bf:
+                bhdr = stock_video.read_header(bf)
+                brecs = list(stock_video.records(bf, bhdr))
+                bf.seek(0)
+                raw_hdr_bytes = bf.read(64 + bhdr["_metadata_size"])
+
+            take2 = reel_dir / "take_002.gvid"
+            period_ns = 1_000_000_000 // 24
+            pts_list = [100_000_000, 100_000_000 + 3 * period_ns]  # 2 missing frames between 0 and 1!
+            crc = zlib.crc32(raw_hdr_bytes)
+            tot_pay = 0
+            with take2.open("wb") as out:
+                out.write(raw_hdr_bytes)
+                for idx, (fr, pts_val) in enumerate(zip(brecs, pts_list)):
+                    fm_b = json.dumps(fr["metadata"], separators=(",", ":")).encode("utf-8")
+                    pay = fr["payload"]
+                    pcrc, mcrc = zlib.crc32(pay), zlib.crc32(fm_b)
+                    fpfx = struct.pack("<4sIQQQIII", b"FRM3", 48, idx, pts_val, len(pay), len(fm_b), pcrc, mcrc)
+                    fhdr = fpfx + struct.pack("<I", zlib.crc32(fpfx))
+                    out.write(fhdr); out.write(fm_b); out.write(pay)
+                    crc = stock_video.crc32_combine(zlib.crc32(fm_b, zlib.crc32(fhdr, crc)), pcrc, len(pay))
+                    tot_pay += len(pay)
+                epfx = struct.pack("<4sIQQQI", b"END3", 48, 2, pts_list[-1], tot_pay, crc)
+                out.write(epfx + struct.pack("<I8s", zlib.crc32(epfx), bytes(8)))
+
+            reel = gpr_mount.VirtualCinemaDngReel(reel_dir, args.render_pipe, pad_drops=True)
+            self.assertEqual(len(reel.subdirs), 2)
+            arc2 = reel.subdirs[1]["archive"]
+            self.assertEqual(arc2.source_frame_count, 2)
+            self.assertEqual(arc2.padded_dropped_frames, 2)
+            self.assertEqual(len(arc2.frames), 4)
+
+            srv = gpr_mount.Nfs3LoopbackServer(("127.0.0.1", 0), reel)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                if platform.system() == "Darwin" and Path("/sbin/mount_nfs").is_file():
+                    mnt_dir = root / "mnt_reel"
+                    gpr_mount.os_mount_nfs(port, mnt_dir)
+                    try:
+                        top_names = sorted(p.name for p in mnt_dir.iterdir())
+                        self.assertEqual(top_names, ["reel_manifest.json", "take_001", "take_002"])
+                        rm = json.loads((mnt_dir / "reel_manifest.json").read_text())
+                        self.assertEqual(rm["take_count"], 2)
+                        self.assertIn("take_001.wav", [p.name for p in (mnt_dir / "take_001").iterdir()])
+                        t2_files = sorted(p.name for p in (mnt_dir / "take_002").iterdir() if p.suffix == ".dng")
+                        self.assertEqual(t2_files, ["000000.dng", "000001.dng", "000002.dng", "000003.dng"])
+                        # Frame 0, 1, 2 are frame 0 + its 2 hold-frames (900 ADU); frame 3 is frame 1 (1800 ADU)
+                        np.testing.assert_array_equal(tifffile.imread(mnt_dir / "take_002" / "000001.dng"), raw0)
+                        np.testing.assert_array_equal(tifffile.imread(mnt_dir / "take_002" / "000002.dng"), raw0)
+                        np.testing.assert_array_equal(tifffile.imread(mnt_dir / "take_002" / "000003.dng"), raw1)
+                    finally:
+                        gpr_mount.os_unmount(mnt_dir)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_dark_color_geometry_and_compiled_camera_profile(self):
+        """Verify dark-frame (51008), dual-illuminant color-chart (50721/50722/50964/50965), lens-geometry (51022), and compile-profile."""
+        import gpr_calibrate_sensor
+        import raw_media
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 160, 120, 12
+            base_meta_p = root / "base_meta.json"
+            base_meta_p.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            # 1. Dark clip with 2 persistent hot pixels
+            rng = np.random.default_rng(16)
+            dark_inputs = []
+            for fi in range(3):
+                df = np.clip(np.round(256.0 + rng.normal(0.0, 1.1, size=(h, w))), 0, 4095).astype(np.uint16)
+                df[22, 34] = 980
+                df[71, 105] = 1650
+                p = root / f"dk_{fi}.raw"
+                df.tofile(p)
+                dark_inputs.append(p)
+            dark_clip = root / "dark.gvid"
+            subprocess.run([
+                str(args.capture),
+                *sum([["--input", str(p)] for p in dark_inputs], []),
+                *sum([["--source-metadata", str(base_meta_p)] for _ in dark_inputs], []),
+                "--output", str(dark_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "3", "--fps-num", "24", "--fps-den", "1", "--workspace-mib", "0",
+            ], check=True, capture_output=True)
+
+            dark_json = root / "dark.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "dark-frame",
+                str(dark_clip), "--decoder-bin", str(args.decoder), "--output", str(dark_json),
+            ], check=True, capture_output=True)
+            dk = json.loads(dark_json.read_text())
+            self.assertEqual(dk["defect_count"], 2)
+            self.assertEqual(dk["defect_coords"], [[22, 34], [71, 105]])
+
+            # 2. Dual-Illuminant 24-patch ColorChecker clips (D65 + Tungsten) with 4 corner fiducials
+            xyz_to_srgb = np.array([
+                [ 3.1338561, -1.6168667, -0.4906146],
+                [-0.9787684,  1.9161415,  0.0334540],
+                [ 0.0719453, -0.2289914,  1.4052427],
+            ], dtype=np.float64)
+            cc_xyz = np.array(gpr_calibrate_sensor.COLORCHECKER_24_XYZ_D50, dtype=np.float64)
+            cc_rgb = np.clip(cc_xyz @ xyz_to_srgb.T, 0.01, 0.95)
+
+            def make_cc_clip(wb_gains, out_clip):
+                img_rgb = np.full((h, w, 3), 0.02, dtype=np.float64)
+                gx0, gy0, gw, gh = 28, 22, 104, 76
+                for idx in range(24):
+                    r, c = divmod(idx, 6)
+                    x0 = int(round(gx0 + c * gw / 6.0)) + 2
+                    x1 = int(round(gx0 + (c + 1) * gw / 6.0)) - 2
+                    y0 = int(round(gy0 + r * gh / 4.0)) + 2
+                    y1 = int(round(gy0 + (r + 1) * gh / 4.0)) - 2
+                    img_rgb[y0:y1, x0:x1] = cc_rgb[idx] * wb_gains
+                for fu in (-0.08, 1.08):
+                    for fv in (-0.10, 1.10):
+                        cx, cy = int(round(gx0 + fu * gw)), int(round(gy0 + fv * gh))
+                        img_rgb[cy - 3:cy + 3, cx - 3:cx + 3] = 0.98 * wb_gains
+                img_rgb = img_rgb / max(1.0, float(img_rgb.max())) * 2800.0
+                bayer = np.zeros((h, w), dtype=np.uint16)
+                bayer[0::2, 0::2] = np.clip(np.round(256.0 + img_rgb[0::2, 0::2, 2]), 0, 4095)
+                bayer[0::2, 1::2] = np.clip(np.round(256.0 + img_rgb[0::2, 1::2, 1]), 0, 4095)
+                bayer[1::2, 0::2] = np.clip(np.round(256.0 + img_rgb[1::2, 0::2, 1]), 0, 4095)
+                bayer[1::2, 1::2] = np.clip(np.round(256.0 + img_rgb[1::2, 1::2, 0]), 0, 4095)
+                rp = root / (out_clip.stem + ".raw")
+                bayer.tofile(rp)
+                subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                    "--input", str(rp), "--source-metadata", str(base_meta_p),
+                    "--output", str(out_clip), "--width", str(w), "--height", str(h),
+                    "--cfa", "BGGR", "--sample-bits", str(bits),
+                    "--codec", "bl01", "--frames", "2", "--fps", "24",
+                    "--workspace-mib", "0", "--capture-bin", str(args.capture),
+                ], check=True, capture_output=True)
+
+            d65_clip = root / "cc_d65.gvid"
+            stdA_clip = root / "cc_stdA.gvid"
+            make_cc_clip(np.array([0.48, 1.0, 0.72]), d65_clip)
+            make_cc_clip(np.array([0.85, 1.0, 0.35]), stdA_clip)
+
+            color_json = root / "color.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "color-chart",
+                "--d65-clip", str(d65_clip), "--tungsten-clip", str(stdA_clip),
+                "--decoder-bin", str(args.decoder), "--output", str(color_json),
+            ], check=True, capture_output=True)
+            cl = json.loads(color_json.read_text())
+            self.assertTrue(cl["dual_illuminant"])
+            self.assertLess(cl["d65_fit"]["mean_delta_e_ab_calibrated"], 1.5)
+            fm2 = np.array(cl["forward_matrix_2"]).reshape(3, 3)
+            np.testing.assert_allclose(fm2 @ np.ones(3), np.array(gpr_calibrate_sensor.D50_XYZ), atol=1e-4)
+
+            # 3. Checkerboard geometry + unified compile-profile -> patch metadata & render!
+            yy, xx = np.mgrid[0:h, 0:w]
+            chk = np.where(((xx // 16 + yy // 16) % 2 == 0), 3000, 450).astype(np.uint16)
+            chk_raw = root / "chk.raw"
+            chk.tofile(chk_raw)
+            chk_clip = root / "chk.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(chk_raw), "--source-metadata", str(base_meta_p),
+                "--output", str(chk_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True)
+            geom_json = root / "geom.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "lens-geometry",
+                str(chk_clip), "--decoder-bin", str(args.decoder), "--output", str(geom_json),
+            ], check=True, capture_output=True)
+
+            prof_json = root / "profile.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "compile-profile",
+                "--name", "Test Profile", "--dark", str(dark_json),
+                "--color", str(color_json), "--geometry", str(geom_json),
+                "--output", str(prof_json),
+            ], check=True, capture_output=True)
+            prof = json.loads(prof_json.read_text())
+            self.assertEqual(prof["schema"], "gpr.camera_profile.v1")
+
+            patched_meta_p = root / "full_cal_meta.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "compile-profile",
+                "--dark", str(dark_json), "--color", str(color_json), "--geometry", str(geom_json),
+                "--base-metadata", str(base_meta_p), "--output", str(patched_meta_p),
+            ], check=True, capture_output=True)
+            pmeta = json.loads(patched_meta_p.read_text())
+            raw_media.validate(pmeta)
+            codes = {t["code"] for t in pmeta["image"]}
+            for expected_code in (50714, 50721, 50722, 50778, 50779, 50964, 50965, 51008, 51022):
+                self.assertIn(expected_code, codes)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

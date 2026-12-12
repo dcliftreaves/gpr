@@ -15,8 +15,8 @@ CinemaDNG dumps 1,440 separate files per minute and chokes embedded storage. Eve
 | **License / Royalties** | Open | Closed / royalty-bearing | **Dual Apache-2.0 / MIT (zero royalties)** |
 | **Real-Time on Pi 5 (IMX477)** | Chokes storage/CPU | Unavailable | **24–50 fps `VC-5` / `AN02` / `AN01` / `BL01` (0 overruns)** |
 | **Fidelity Modes** | Uncompressed / slow lossless | Fixed lossy | **4 explicit modes: `VC-5`, `AN02`, `AN01`, `BL01`** |
-| **Look & Post Interop** | External sidecars | Vendor-locked | **Zero-copy virtual CinemaDNG `mount` + ACES 2.0 AMF + Hamilton-Adams ProRes** |
-| **Field Monitoring** | External recorder | Proprietary | **Built-in phone/browser HUD (`live`): focus peaking, zebras, histogram, REC** |
+| **Look & Post Interop** | External sidecars | Vendor-locked | **Whole-reel virtual CinemaDNG `mount` (`--cfr-sync`) + macOS Finder launcher + ACES 2.0 AMF + Hamilton-Adams ProRes** |
+| **Field Monitoring & Cal** | External recorder | Proprietary | **Phone/browser HUD (`1:1 ZOOM`, shutter angle, `ETTR`, takes download) + DNG 1.4 dark/flat/color/CA calibration** |
 
 ### Four Explicit Operating Points (Same Container)
 Measured on **Raspberry Pi 5** (`aarch64` Cortex-A76, live Sony IMX477 12-bit RAW + 4K12 replay):
@@ -51,13 +51,17 @@ python3 tools/gpr_cam.py inspect shot01.gvid
 # 3. Recover verified frames after a power cut / battery pull
 python3 tools/gpr_cam.py recover cut_shot.gvid recovered.gvid
 
-# 4. Mount as an instant zero-copy virtual CinemaDNG folder for DaVinci Resolve (or export DNG files)
-python3 tools/gpr_cam.py mount shot01.gvid /tmp/shot01_cinemadng
+# 4. Mount a single clip OR an entire SSD/reel of .gvid (+ .wav) takes as zero-copy virtual CinemaDNG
+#    (--cfr-sync pads any dropped sensor intervals via hardware pts_ns; or double-click tools/Mount_GVID_Takes.command on macOS)
+python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
 # 5. Stream-render a calibrated ProRes 422 HQ master via C++ gpr_render_pipe
 #    (Hamilton-Adams edge-directed demosaic + Bayer hot/dead pixel healing + DNG GainMap flat-fielding)
 python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --look look.json
+
+# 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, 4-phase GainMap, Dual-Illuminant ColorChecker, lateral CA)
+python3 tools/gpr_cam.py calibrate compile-profile --dark dark.json --flat-field flat.json --color color.json --geometry geom.json --output imx477_16mm_profile.json
 ```
 
 ---

@@ -13,6 +13,7 @@ Subcommands:
 """
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -128,6 +129,8 @@ def cmd_record(args):
                 cmd += ["--audio-device", args.audio_device]
             if args.prefer_16bit:
                 cmd.append("--prefer-16bit")
+            if args.camera_profile:
+                cmd += ["--camera-profile", args.camera_profile]
             if clip_meta_path:
                 cmd += ["--clip-metadata", clip_meta_path]
             res = run(cmd)
@@ -163,6 +166,8 @@ def cmd_live(args):
             cmd += ["--audio-device", str(args.audio_device)]
         if args.prefer_16bit:
             cmd.append("--prefer-16bit")
+        if args.camera_profile:
+            cmd += ["--camera-profile", str(args.camera_profile)]
         if clip_meta_path:
             cmd += ["--clip-metadata", str(clip_meta_path)]
         rc = subprocess.call(cmd)
@@ -262,7 +267,44 @@ def cmd_mount(args):
         port=args.port,
         serve_only=args.serve_only,
         ready_file=args.ready_file,
+        pad_drops=args.cfr_sync,
+        show_in_finder=args.show_in_finder,
     )
+
+
+def _illuminant_cct_k(code: int) -> float:
+    return {
+        17: 2856.0,  # Standard Light A (Tungsten)
+        18: 4874.0,  # Standard Light B
+        19: 6774.0,  # Standard Light C
+        20: 5503.0,  # D55
+        21: 6504.0,  # D65
+        22: 7504.0,  # D75
+        23: 5003.0,  # D50
+        24: 3200.0,  # ISO Studio Tungsten
+    }.get(int(code), 6504.0)
+
+
+def _estimate_dual_illuminant_weight(asn, cm1, cm2, cct1_k: float, cct2_k: float) -> float:
+    """Estimate mired interpolation weight w in [0, 1] (0 -> ill1, 1 -> ill2) from AsShotNeutral."""
+    import numpy as np
+    if abs(cct1_k - cct2_k) < 50.0:
+        return 0.5
+    mired1 = 1e6 / cct1_k
+    mired2 = 1e6 / cct2_k
+    # Compare observed AsShotNeutral R/B ratio against neutral predicted by CM1*XYZ(ill1) vs CM2*XYZ(ill2)
+    xyz_a = np.array([1.09850, 1.00000, 0.35585], dtype=np.float64) if cct1_k < 4000.0 else np.array([0.95047, 1.0, 1.08883])
+    xyz_d = np.array([0.95047, 1.00000, 1.08883], dtype=np.float64) if cct2_k > 5500.0 else np.array([0.96422, 1.0, 0.82521])
+    n1 = np.maximum(1e-5, cm1 @ xyz_a)
+    n2 = np.maximum(1e-5, cm2 @ xyz_d)
+    r1 = math.log((n1[0] / n1[1]) / (n1[2] / n1[1]))
+    r2 = math.log((n2[0] / n2[1]) / (n2[2] / n2[1]))
+    ro = math.log(max(1e-5, asn[0] / asn[1]) / max(1e-5, asn[2] / asn[1]))
+    if abs(r2 - r1) < 1e-5:
+        return 0.5
+    u = max(0.0, min(1.0, (ro - r1) / (r2 - r1)))
+    mired_est = mired1 + u * (mired2 - mired1)
+    return float(max(0.0, min(1.0, (mired_est - mired1) / (mired2 - mired1))))
 
 
 def _extract_frame_cal_from_rmeta(rmeta: dict, sample_bits: int, d50_xyz, xyz_d50_to_rec709):
@@ -277,18 +319,40 @@ def _extract_frame_cal_from_rmeta(rmeta: dict, sample_bits: int, d50_xyz, xyz_d5
         white = float(raw_media.values(tags[50717])[0])
     else:
         white = float((1 << sample_bits) - 1)
-    if 50721 in tags:
-        cm = np.array(raw_media.values(tags[50721]), dtype=np.float64).reshape(3, 3)
+    if 50728 in tags:
+        asn = np.array(raw_media.values(tags[50728]), dtype=np.float64)
+        wb = ((1.0 / asn) / (1.0 / asn[1])).astype(np.float32)
+    else:
+        asn = np.ones(3, dtype=np.float64)
+        wb = np.ones(3, dtype=np.float32)
+
+    w_dual = 0.0
+    if 50721 in tags and 50722 in tags:
+        cm1 = np.array(raw_media.values(tags[50721]), dtype=np.float64).reshape(3, 3)
+        cm2 = np.array(raw_media.values(tags[50722]), dtype=np.float64).reshape(3, 3)
+        cct1 = _illuminant_cct_k(raw_media.values(tags[50778])[0]) if 50778 in tags else 2856.0
+        cct2 = _illuminant_cct_k(raw_media.values(tags[50779])[0]) if 50779 in tags else 6504.0
+        w_dual = _estimate_dual_illuminant_weight(asn, cm1, cm2, cct1, cct2)
+    else:
+        cm1 = np.array(raw_media.values(tags[50721]), dtype=np.float64).reshape(3, 3) if 50721 in tags else None
+        cm2 = None
+
+    if 50964 in tags:
+        fm1 = np.array(raw_media.values(tags[50964]), dtype=np.float64).reshape(3, 3)
+        if 50965 in tags:
+            fm2 = np.array(raw_media.values(tags[50965]), dtype=np.float64).reshape(3, 3)
+            fm = (1.0 - w_dual) * fm1 + w_dual * fm2
+        else:
+            fm = fm1
+        m = xyz_d50_to_rec709 @ fm
+        m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
+    elif cm1 is not None:
+        cm = ((1.0 - w_dual) * cm1 + w_dual * cm2) if cm2 is not None else cm1
         raw_ref = np.maximum(cm @ d50_xyz, 1e-4)
         m = xyz_d50_to_rec709 @ np.linalg.inv(cm) @ np.diag(raw_ref)
         m = (m / m.sum(axis=1, keepdims=True)).astype(np.float32)
     else:
         m = np.eye(3, dtype=np.float32)
-    if 50728 in tags:
-        asn = np.array(raw_media.values(tags[50728]), dtype=np.float64)
-        wb = ((1.0 / asn) / (1.0 / asn[1])).astype(np.float32)
-    else:
-        wb = np.ones(3, dtype=np.float32)
     return black, white, wb, m
 
 
@@ -516,12 +580,15 @@ def cmd_render(args):
 
 
 def cmd_calibrate(args):
-    if args.cal_cmd == "imx477-profile":
-        gpr_calibrate_sensor.cmd_imx477_default(args)
-    elif args.cal_cmd == "flat-field":
-        gpr_calibrate_sensor.cmd_flat_field(args)
-    else:
-        gpr_calibrate_sensor.cmd_analyze(args)
+    {
+        "imx477-profile": gpr_calibrate_sensor.cmd_imx477_default,
+        "flat-field": gpr_calibrate_sensor.cmd_flat_field,
+        "dark-frame": gpr_calibrate_sensor.cmd_dark_frame,
+        "color-chart": gpr_calibrate_sensor.cmd_color_chart,
+        "lens-geometry": gpr_calibrate_sensor.cmd_lens_geometry,
+        "compile-profile": gpr_calibrate_sensor.cmd_compile_profile,
+        "analyze": gpr_calibrate_sensor.cmd_analyze,
+    }[args.cal_cmd](args)
 
 
 def main():
@@ -550,6 +617,7 @@ def main():
     r.add_argument("--input", type=Path, help="Optional RAW fixture input (omit for live libcamera capture)")
     r.add_argument("--source-metadata", type=Path, help="Optional per-frame calibration JSON for fixture replay")
     r.add_argument("--clip-metadata", type=Path, help="Optional clip metadata JSON")
+    r.add_argument("--camera-profile", type=Path, help="Optional gpr.camera_profile.v1 JSON for calibrated sensor/lens tags")
     r.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON to embed in clip metadata")
     r.add_argument("--paced", action="store_true")
     r.add_argument("--capture-bin", type=Path)
@@ -571,6 +639,7 @@ def main():
     lv.add_argument("--audio-device", default="")
     lv.add_argument("--prefer-16bit", action="store_true")
     lv.add_argument("--clip-metadata", type=Path)
+    lv.add_argument("--camera-profile", type=Path, help="Optional gpr.camera_profile.v1 JSON for calibrated sensor/lens tags")
     lv.add_argument("--look", type=Path)
     lv.add_argument("--libcamera-bin", type=Path)
 
@@ -591,11 +660,15 @@ def main():
     e.add_argument("--recover", action="store_true")
     e.add_argument("--decoder-bin", type=Path)
 
-    mnt = sub.add_parser("mount", help="Mount a .gvid clip as a zero-copy virtual CinemaDNG folder")
-    mnt.add_argument("clip", type=Path)
+    mnt = sub.add_parser("mount", help="Mount a .gvid clip or directory of takes as zero-copy virtual CinemaDNG")
+    mnt.add_argument("clip", type=Path, help="Input .gvid clip OR directory/card of .gvid takes")
     mnt.add_argument("mountpoint", nargs="?", type=Path)
     mnt.add_argument("--metadata-file", type=Path)
     mnt.add_argument("--recover", action="store_true")
+    mnt.add_argument("--cfr-sync", dest="cfr_sync", action="store_true", default=None,
+                     help="Pad dropped pts_ns frame gaps with hold frames so audio never drifts")
+    mnt.add_argument("--no-cfr-sync", dest="cfr_sync", action="store_false")
+    mnt.add_argument("--show-in-finder", action="store_true")
     mnt.add_argument("--cache-frames", type=int, default=16)
     mnt.add_argument("--port", type=int, default=0)
     mnt.add_argument("--serve-only", action="store_true")
@@ -637,6 +710,41 @@ def main():
     cff.add_argument("--base-metadata", type=Path)
     cff.add_argument("--decoder-bin", type=Path)
     cff.add_argument("--output", type=Path)
+
+    cdk = csub.add_parser("dark-frame")
+    cdk.add_argument("clip", type=Path)
+    cdk.add_argument("--high-gain-clip", type=Path)
+    cdk.add_argument("--sigma-mult", type=float, default=8.0)
+    cdk.add_argument("--min-excess-adu", type=float, default=12.0)
+    cdk.add_argument("--base-metadata", type=Path)
+    cdk.add_argument("--decoder-bin", type=Path)
+    cdk.add_argument("--output", type=Path)
+
+    ccc = csub.add_parser("color-chart")
+    ccc.add_argument("--d65-clip", type=Path, required=True)
+    ccc.add_argument("--tungsten-clip", type=Path)
+    ccc.add_argument("--black-level", default="256.0")
+    ccc.add_argument("--grid-box")
+    ccc.add_argument("--base-metadata", type=Path)
+    ccc.add_argument("--decoder-bin", type=Path)
+    ccc.add_argument("--output", type=Path)
+
+    clg = csub.add_parser("lens-geometry")
+    clg.add_argument("clip", type=Path)
+    clg.add_argument("--black-level", default="256.0")
+    clg.add_argument("--base-metadata", type=Path)
+    clg.add_argument("--decoder-bin", type=Path)
+    clg.add_argument("--output", type=Path)
+
+    ccp = csub.add_parser("compile-profile")
+    ccp.add_argument("--name", default="Custom Cinema Profile")
+    ccp.add_argument("--dark", type=Path)
+    ccp.add_argument("--flat-field", type=Path)
+    ccp.add_argument("--color", type=Path)
+    ccp.add_argument("--geometry", type=Path)
+    ccp.add_argument("--noise", type=Path)
+    ccp.add_argument("--base-metadata", type=Path)
+    ccp.add_argument("--output", type=Path)
 
     args = p.parse_args()
     {
