@@ -11,11 +11,95 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import zipfile
 import wave
+
+
+def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
+    """Cross-platform (Windows/Linux/macOS) binary pipe & CLI smoke test for gpr_capture_app, gpr_render_pipe, gpr_lj92_decode."""
+    ext = '.exe' if os.name == 'nt' else ''
+    def locate(name: str) -> Path:
+        for cand in (build / 'Release' / (name + ext), build / (name + ext)):
+            if cand.is_file():
+                return cand
+        raise RuntimeError(f'Missing camera CLI binary {name + ext} in {build}')
+
+    cap_bin = locate('gpr_capture_app')
+    pipe_bin = locate('gpr_render_pipe')
+    lj92_bin = locate('gpr_lj92_decode')
+
+    # 1. Verify Windows drag-and-drop helpers are packaged
+    for bat in ('Convert_GVID_to_Edit.bat', 'Ingest_CinemaDNG_to_GVID.bat'):
+        if not (src / 'tools' / bat).is_file():
+            raise RuntimeError(f'Missing Windows helper {bat}')
+
+    # 2. Verify gpr_lj92_decode executes cleanly (no missing DLLs) and rejects invalid bitstream
+    lj_res = subprocess.run([str(lj92_bin)], input=b'NOT_A_JPEG', capture_output=True)
+    if lj_res.returncode == 0:
+        raise RuntimeError('gpr_lj92_decode unexpectedly succeeded on invalid input')
+
+    # 3. Binary stdin piping -> AN02 .gvid with embedded look & lens metadata (includes 0x0A/0x0D bytes to catch Windows CRLF bugs)
+    e2e_dir = dest / 'cli_e2e'
+    e2e_dir.mkdir(exist_ok=True)
+    w, h, nframes = 256, 128, 4
+    frame_bytes = struct.pack(f'<{w * h}H', *[(0x0A0A if (i % 7 == 0) else (0x0D0A if (i % 11 == 0) else (512 + (i * 17) % 3000))) for i in range(w * h)])
+    clip_meta = e2e_dir / 'clip_meta.json'
+    clip_meta.write_text(json.dumps({
+        'lens': {'name': '16mm f/1.4', 'fstop': '1.4', 'psf_deconvolve': False},
+        'look': {
+            'schema': 'gpr.look.v1',
+            'name': 'kodak-2383-print',
+            'working_space': 'linear_rec709',
+            'exposure_ev': 0.0,
+            'highlight_knee': 0.25,
+            'cdl': {'slope': [1.04, 1.01, 0.96], 'offset': [-0.01, 0.0, 0.012], 'power': [1.08, 1.08, 1.08], 'saturation': 1.12},
+            'tone_curve': {'type': 'filmic', 'highlight_knee': 0.25},
+            'grain': {'enabled': False, 'sigma': 0.0, 'seed_base': 0},
+        },
+    }))
+    gvid = e2e_dir / 'win_e2e_an02.gvid'
+    cap_res = subprocess.run([
+        str(cap_bin), '--input-stdin', '--output', str(gvid),
+        '--width', str(w), '--height', str(h), '--cfa', 'RGGB', '--sample-bits', '12',
+        '--codec', 'an02', '--step-sigma', '0.75', '--frames', str(nframes),
+        '--fps-num', '24', '--fps-den', '1', '--clip-metadata', str(clip_meta),
+    ], input=frame_bytes * nframes, capture_output=True)
+    if cap_res.returncode != 0 or not gvid.is_file() or gvid.stat().st_size < 1024:
+        raise RuntimeError(f'gpr_capture_app --input-stdin failed ({cap_res.returncode}): {cap_res.stderr.decode("utf-8", "replace")}')
+
+    # 4. Binary stdout piping -> gpr_render_pipe exact byte-count check (proves _O_BINARY on Windows)
+    spec = e2e_dir / 'spec.txt'
+    lines = ['LOOK 0.0 1.04 1.01 0.96 -0.01 0.0 0.012 1.08 1.08 1.08 1.12 0.25 0.0 0']
+    for _ in range(nframes):
+        lines.append('FRAME 256.0 4095.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 3.0e-4 1.0e-6')
+    spec.write_text('\n'.join(lines) + '\n')
+    rp_res = subprocess.run([
+        str(pipe_bin), '--clip', str(gvid), '--spec', str(spec),
+        '--demosaic', 'ha', '--transfer', 'filmic', '--highlight-recovery', 'on',
+    ], capture_output=True)
+    expected_rgb48 = nframes * w * h * 6
+    if rp_res.returncode != 0 or len(rp_res.stdout) != expected_rgb48:
+        raise RuntimeError(f'gpr_render_pipe binary stdout mismatch: rc={rp_res.returncode} got={len(rp_res.stdout)} expected={expected_rgb48} err={rp_res.stderr.decode("utf-8", "replace")}')
+
+    # 5. If ffmpeg is available on runner (including windows-latest), verify ProRes & DNxHR pipe encode
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg:
+        for enc_name, enc_args in (
+            ('prores_ks', ['-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-threads', '0']),
+            ('dnxhr', ['-c:v', 'dnxhd', '-profile:v', 'dnxhr_hqx', '-pix_fmt', 'yuv422p10le', '-threads', '0']),
+        ):
+            mov = e2e_dir / f'win_e2e_{enc_name}.mov'
+            ff_res = subprocess.run([
+                ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'rawvideo', '-pix_fmt', 'rgb48le', '-s', f'{w}x{h}', '-r', '24',
+                '-i', 'pipe:0', *enc_args, '-movflags', '+faststart', str(mov),
+            ], input=rp_res.stdout, capture_output=True)
+            if ff_res.returncode != 0 or not mov.is_file() or mov.stat().st_size < 2048:
+                raise RuntimeError(f'ffmpeg {enc_name} encode failed ({ff_res.returncode}): {ff_res.stderr.decode("utf-8", "replace")}')
 
 
 def main():
@@ -170,7 +254,7 @@ def main():
             if doc.is_dir(): shutil.copytree(doc, src/'docs'/doc.name)
             else: shutil.copy2(doc, src/'docs'/doc.name)
         (src/'tools').mkdir()
-        for tool in ('stock_video.py', 'raw_media.py', 'stock_crop.py', 'qualify_raw_video.py', 'raw_sequence.py', 'stock_look.py', 'gpr_cam.py', 'gpr_mount.py', 'gpr_calibrate_sensor.py', 'Mount_GVID_Takes.command', 'install_pi_hq.sh', 'stock_still.py', 'stock_mov.py', 'stock_prores.py', 'stock_preview.py', 'stock_cnn_models.py', 'stock_cnn_metadata.py', 'stock_av.py', 'stock_coreml.py', 'stock_metal.py', 'stock_native.py', 'stock_sequence.py', 'stock_upres.py'): shutil.copy2(root/'tools'/tool, src/'tools'/tool)
+        for tool in ('stock_video.py', 'raw_media.py', 'stock_crop.py', 'qualify_raw_video.py', 'raw_sequence.py', 'stock_look.py', 'gpr_cam.py', 'gpr_mount.py', 'gpr_calibrate_sensor.py', 'Mount_GVID_Takes.command', 'Convert_GVID_to_Edit.bat', 'Ingest_CinemaDNG_to_GVID.bat', 'install_pi_hq.sh', 'stock_still.py', 'stock_mov.py', 'stock_prores.py', 'stock_preview.py', 'stock_cnn_models.py', 'stock_cnn_metadata.py', 'stock_av.py', 'stock_coreml.py', 'stock_metal.py', 'stock_native.py', 'stock_sequence.py', 'stock_upres.py'): shutil.copy2(root/'tools'/tool, src/'tools'/tool)
         shutil.copytree(root/'tools/ffmpeg_stock',src/'tools/ffmpeg_stock',ignore=shutil.ignore_patterns('__pycache__'))
         (src/'source/app').mkdir(parents=True)
         shutil.copy2(root/'source/app/gpr_mov.cpp',src/'source/app/gpr_mov.cpp')
@@ -199,6 +283,8 @@ def main():
         run(command, dest/'configure.log')
         run(['cmake', '--build', build, '--config', 'Release', '--parallel', '4'], dest/'build.log')
         run(['ctest', '--test-dir', build, '-C', 'Release', '--output-on-failure'], dest/'test.log')
+        if name == 'camera':
+            verify_camera_cli_e2e(src, build, dest)
         run(['cmake', '--install', build, '--config', 'Release'], dest/'install.log')
         run(['cpack', '--config', build/'CPackConfig.cmake', '-C', 'Release', '-G', 'ZIP', '-B', dest/'archives'], dest/'package.log')
         archive = next((dest/'archives').glob('*.zip'))
