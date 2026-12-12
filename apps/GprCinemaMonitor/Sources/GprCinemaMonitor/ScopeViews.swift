@@ -5,10 +5,13 @@ import GprCinemaCore
 import SwiftUI
 
 enum ScopeMode: String, CaseIterable, Sendable {
-    case parade = "PARADE"
+    case simpleHist = "2D"
+    case fullHist = "HIST"
     case waveform = "WAVE"
-    case histogram = "HIST"
+    case parade = "PARADE"
     case vectorscope = "VEC"
+
+    var needsPixelRaster: Bool { self != .simpleHist }
 
     var next: ScopeMode {
         let all = ScopeMode.allCases
@@ -97,11 +100,13 @@ enum ScopeRasterizer {
         var out = [UInt8](repeating: 0, count: outW * outH * 4)
 
         switch mode {
+        case .simpleHist:
+            return (nil, metrics)
         case .parade:
             renderParade(rgba: rgba, sW: sW, sH: sH, out: &out)
         case .waveform:
             renderWaveform(rgba: rgba, sW: sW, sH: sH, out: &out)
-        case .histogram:
+        case .fullHist:
             renderHistogram(rgba: rgba, sW: sW, sH: sH, out: &out)
         case .vectorscope:
             renderVectorscope(rgba: rgba, sW: sW, sH: sH, out: &out)
@@ -417,7 +422,7 @@ final class LiveScopeEngine: ObservableObject {
     private var inFlight = false
 
     func ingest(frame: CGImage?, mode: ScopeMode, force: Bool = false) {
-        guard let frame else { return }
+        guard mode.needsPixelRaster, let frame else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if !force && (inFlight || (now - lastDispatch) < 0.055) { return }
         lastDispatch = now
@@ -438,10 +443,36 @@ final class LiveScopeEngine: ObservableObject {
 // MARK: - Cinema Scope View (Volumetric Raster + Crisp IRE / Vectorscope Graticule)
 
 struct ScopeCanvasView: View {
+    let status: CameraStatus?
     let scopeImage: CGImage?
     let metrics: ExposureClipMetrics
     let mode: ScopeMode
     var showLabels: Bool = false
+
+    private func smoothCurvePath(points: [CGPoint], closeAtBottom bottomY: CGFloat?, leftX: CGFloat, rightX: CGFloat) -> Path {
+        var path = Path()
+        guard points.count >= 2 else { return path }
+        if let by = bottomY {
+            path.move(to: CGPoint(x: leftX, y: by))
+            path.addLine(to: points[0])
+        } else {
+            path.move(to: points[0])
+        }
+        for i in 0..<(points.count - 1) {
+            let p0 = points[i]
+            let p1 = points[i + 1]
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            path.addQuadCurve(to: mid, control: p0)
+        }
+        if let last = points.last {
+            path.addLine(to: last)
+        }
+        if let by = bottomY {
+            path.addLine(to: CGPoint(x: rightX, y: by))
+            path.closeSubpath()
+        }
+        return path
+    }
 
     var body: some View {
         ZStack {
@@ -452,19 +483,49 @@ struct ScopeCanvasView: View {
                 endPoint: .bottom
             )
 
-            // Volumetric 3D-phosphor raster
-            if let img = scopeImage {
+            // Volumetric 3D-phosphor raster (only active when mode.needsPixelRaster is true)
+            if mode.needsPixelRaster, let img = scopeImage {
                 Image(decorative: img, scale: 1.0)
                     .resizable()
                     .interpolation(.medium)
                     .padding(.leading, showLabels && mode != .vectorscope ? 22 : 0)
             }
 
-            // Crisp broadcast graticule overlay
+            // Crisp broadcast graticule + lightweight 2D histogram overlay
             Canvas { ctx, size in
                 let leftPad: CGFloat = (showLabels && mode != .vectorscope) ? 22 : 0
                 let w = max(1, size.width - leftPad)
                 let h = max(1, size.height)
+
+                // Lightweight zero-rasterization 2D Luma + RGB Histogram from camera /status
+                if mode == .simpleHist, let s = status,
+                   let hr = s.histR, let hg = s.histG, let hb = s.histB, hr.count == 32 {
+                    let luma = (0..<32).map { i in (hr[i] * 3 + hg[i] * 6 + hb[i]) / 10 }
+                    let maxV = max(1, max((hr + hg + hb).max() ?? 1, luma.max() ?? 1))
+
+                    let lumaPts = (0..<32).map { i in
+                        CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
+                                y: h - (CGFloat(luma[i]) / CGFloat(maxV)) * (h - 4))
+                    }
+                    let lumaFill = smoothCurvePath(points: lumaPts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
+                    ctx.fill(lumaFill, with: .color(Color.white.opacity(0.24)))
+
+                    let channels: [([Int], Color)] = [
+                        (hr, Color(red: 1.0, green: 0.30, blue: 0.28)),
+                        (hg, Color(red: 0.28, green: 0.92, blue: 0.45)),
+                        (hb, Color(red: 0.32, green: 0.62, blue: 1.0)),
+                    ]
+                    for (bins, col) in channels {
+                        let pts = (0..<32).map { i in
+                            CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
+                                    y: h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 4))
+                        }
+                        let fill = smoothCurvePath(points: pts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
+                        let stroke = smoothCurvePath(points: pts, closeAtBottom: nil, leftX: leftPad, rightX: size.width)
+                        ctx.fill(fill, with: .color(col.opacity(0.18)))
+                        ctx.stroke(stroke, with: .color(col.opacity(0.95)), lineWidth: 1.35)
+                    }
+                }
 
                 if mode == .vectorscope {
                     let cx = size.width * 0.5
@@ -561,8 +622,8 @@ struct ScopeCanvasView: View {
                     }
                 }
 
-                // Highlight clip & shadow crush edge warning bars on Histogram
-                if mode == .histogram {
+                // Highlight clip & shadow crush edge warning bars on Histogram modes
+                if mode == .simpleHist || mode == .fullHist {
                     if metrics.highlightClipPct > 0.2 {
                         ctx.fill(Path(CGRect(x: size.width - 3, y: 0, width: 3, height: h)),
                                  with: .color(Color.red.opacity(0.9)))

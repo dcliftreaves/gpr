@@ -48,7 +48,7 @@ public struct CinemaMonitorView: View {
     @State private var showCrosshair: Bool = false
     @State private var showCleanFeed: Bool = false
     @State private var showFiveZones: Bool = false
-    @State private var scopeMode: ScopeMode = .parade
+    @State private var scopeMode: ScopeMode = .simpleHist
     @StateObject private var scopeEngine = LiveScopeEngine()
     @State private var expandScope: Bool = false
     @State private var showTakesSheet: Bool = false
@@ -892,7 +892,9 @@ public struct CinemaMonitorView: View {
 
     private var bottomDock: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            let clipM = scopeEngine.scopeImage != nil ? scopeEngine.metrics : ExposureClipMetrics.compute(from: cam.status)
+            let clipM = (scopeMode.needsPixelRaster && scopeEngine.scopeImage != nil)
+                ? scopeEngine.metrics
+                : ExposureClipMetrics.compute(from: cam.status)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 4) {
                     ForEach(ScopeMode.allCases, id: \.self) { m in
@@ -937,6 +939,7 @@ public struct CinemaMonitorView: View {
                     .buttonStyle(.plain)
                 }
                 ScopeCanvasView(
+                    status: cam.status,
                     scopeImage: scopeEngine.scopeImage,
                     metrics: clipM,
                     mode: scopeMode,
