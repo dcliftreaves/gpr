@@ -33,7 +33,7 @@ def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
     lj92_bin = locate('gpr_lj92_decode')
 
     # 1. Verify Windows drag-and-drop helpers are packaged
-    for bat in ('Convert_GVID_to_Edit.bat', 'Ingest_CinemaDNG_to_GVID.bat'):
+    for bat in ('Convert_GVID_to_Edit.bat', 'Ingest_CinemaDNG_to_GVID.bat', 'Mount_GVID_Virtual_CinemaDNG.bat'):
         if not (src / 'tools' / bat).is_file():
             raise RuntimeError(f'Missing Windows helper {bat}')
 
@@ -89,6 +89,86 @@ def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
             ], input=rp_res.stdout, capture_output=True)
             if ff_res.returncode != 0 or not mov.is_file() or mov.stat().st_size < 2048:
                 raise RuntimeError(f'ffmpeg {enc_name} encode failed ({ff_res.returncode}): {ff_res.stderr.decode("utf-8", "replace")}')
+
+    # 6. Cross-platform Windows/macOS/Linux Zero-Copy Virtual CinemaDNG WebDAV server verification
+    import http.client, struct
+    import raw_media
+    cfa = str(hdr.get('bayer', 'RGGB'))
+    cfa_bytes = bytes({'R': 0, 'G': 1, 'B': 2}[c] for c in cfa)
+    cm_id = struct.pack('<18i', 10000, 10000, 0, 10000, 0, 10000, 0, 10000, 10000, 10000, 0, 10000, 0, 10000, 0, 10000, 10000, 10000)
+    meta_file = e2e_dir / 'fallback_raw_meta.json'
+    meta_file.write_text(json.dumps({
+        'schema': raw_media.SCHEMA,
+        'width': w,
+        'height': h,
+        'cfa': cfa,
+        'sample_bits': int(hdr.get('sample_bits', 12)),
+        'image': [
+            raw_media.record(271, 2, 4, b'GPR\x00'),
+            raw_media.record(272, 2, 7, b'CinePi\x00'),
+            raw_media.record(33421, 3, 2, struct.pack('<2H', 2, 2)),
+            raw_media.record(33422, 1, 4, cfa_bytes),
+            raw_media.record(50706, 1, 4, bytes([1, 4, 0, 0])),
+            raw_media.record(50708, 2, 11, b'GPR CinePi\x00'),
+            raw_media.record(50713, 3, 2, struct.pack('<2H', 1, 1)),
+            raw_media.record(50714, 4, 1, struct.pack('<I', 256)),
+            raw_media.record(50717, 4, 1, struct.pack('<I', (1 << int(hdr.get('sample_bits', 12))) - 1)),
+            raw_media.record(50721, 10, 9, cm_id),
+            raw_media.record(50728, 5, 3, struct.pack('<6I', 10000, 10000, 10000, 10000, 10000, 10000)),
+            raw_media.record(50778, 3, 1, struct.pack('<H', 21)),
+        ],
+        'exif': [],
+        'gps': [],
+    }))
+    ready_file = e2e_dir / 'webdav_ready.json'
+    dav_proc = subprocess.Popen([
+        sys.executable, str(src / 'tools' / 'gpr_mount.py'), str(gvid),
+        '--backend', 'webdav', '--serve-only',
+        '--metadata-file', str(meta_file),
+        '--render-pipe-bin', str(pipe_bin),
+        '--ready-file', str(ready_file),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            if ready_file.is_file():
+                break
+            if dav_proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not ready_file.is_file():
+            err_txt = dav_proc.stderr.read() if dav_proc.stderr else ''
+            raise RuntimeError(f'gpr_mount WebDAV server failed to start: {err_txt}')
+        receipt = json.loads(ready_file.read_text())
+        port = int(receipt['webdav_port'])
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn.request('OPTIONS', '/')
+        r = conn.getresponse(); r.read()
+        if r.status != 200 or r.getheader('DAV') != '1' or r.getheader('MS-Author-Via') != 'DAV':
+            raise RuntimeError(f'WebDAV OPTIONS failed: {r.status} {dict(r.getheaders())}')
+        conn.request('PROPFIND', '/', headers={'Depth': '1'})
+        r = conn.getresponse(); xml = r.read().decode('utf-8', 'replace')
+        if r.status != 207 or '000000.dng' not in xml or 'manifest.json' not in xml:
+            raise RuntimeError(f'WebDAV PROPFIND failed: {r.status} {xml[:300]}')
+        conn.request('HEAD', '/000000.dng')
+        r = conn.getresponse(); r.read()
+        clen = int(r.getheader('Content-Length') or '0')
+        if r.status != 200 or clen < w * h * 2:
+            raise RuntimeError(f'WebDAV HEAD /000000.dng failed: {r.status} clen={clen}')
+        conn.request('GET', '/000000.dng', headers={'Range': 'bytes=0-63'})
+        r = conn.getresponse(); hdr_slice = r.read()
+        if r.status != 206 or len(hdr_slice) != 64 or hdr_slice[:4] != b'II*\x00':
+            raise RuntimeError(f'WebDAV Range header read failed: {r.status} len={len(hdr_slice)}')
+        conn.request('GET', '/000000.dng')
+        r = conn.getresponse(); full_dng = r.read()
+        if r.status != 200 or len(full_dng) != clen or full_dng[:4] != b'II*\x00':
+            raise RuntimeError(f'WebDAV GET /000000.dng failed: {r.status} got={len(full_dng)} expected={clen}')
+        conn.close()
+    finally:
+        dav_proc.terminate()
+        try:
+            dav_proc.wait(timeout=5)
+        except Exception:
+            dav_proc.kill()
 
 
 def main():
