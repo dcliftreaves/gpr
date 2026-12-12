@@ -537,6 +537,36 @@ def _detect_wav_pcm_codec(wav_path: Path) -> str:
     return "pcm_s16le"
 
 
+def _detect_best_encoder(ffmpeg: str, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5)
+            if "prores_videotoolbox" in res.stdout:
+                return "prores_vt"
+        except Exception:
+            pass
+    return "prores_ks"
+
+
+def _encoder_ffmpeg_args(enc: str):
+    if enc == "prores_vt":
+        return [
+            "-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        ]
+    if enc == "dnxhr":
+        return [
+            "-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", "-pix_fmt", "yuv422p10le", "-threads", "0",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        ]
+    return [
+        "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-threads", "0",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+    ]
+
+
 def cmd_render(args):
     """Stream-render a calibrated ProRes 422 HQ .mov via C++ gpr_render_pipe -> FFmpeg (zero temp TIFFs)."""
     if args.output.exists():
@@ -685,10 +715,8 @@ def cmd_render(args):
                     break
             ff_cmd += ["-i", str(wav_sidecar)]
 
-        ff_cmd += [
-            "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le",
-            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-        ]
+        chosen_enc = _detect_best_encoder(ffmpeg, getattr(args, "encoder", "auto"))
+        ff_cmd += _encoder_ffmpeg_args(chosen_enc)
         if has_audio:
             ff_cmd += ["-c:a", pcm_codec, "-shortest"]
         ff_cmd += ["-movflags", "+faststart", str(args.output)]
@@ -712,6 +740,7 @@ def cmd_render(args):
     print(json.dumps({
         "schema": "gpr.cam_render.v1",
         "engine": "gpr_render_pipe_cpp",
+        "video_encoder": chosen_enc,
         "demosaic": args.demosaic,
         "defect_pixel_correction": not args.no_dpc,
         "lateral_ca_correction": bool(warp_planes) and apply_ca,
@@ -750,21 +779,64 @@ def cmd_calibrate(args):
     }[args.cal_cmd](args)
 
 
+def _decode_lj92_page(dng_path: Path, page) -> "np.ndarray":
+    """Zero-dependency fallback decoder for Lossless JPEG (TIFF compression=7) DNG pages using gpr_lj92_decode."""
+    import numpy as np
+    lj92_bin = find_binary("gpr_lj92_decode")
+    h, w = int(page.shape[0]), int(page.shape[1])
+    offsets = list(page.dataoffsets)
+    counts = list(page.databytecounts)
+    out = np.zeros((h, w), dtype=np.uint16)
+
+    with dng_path.open("rb") as fh:
+        if page.is_tiled:
+            tw = int(page.tilewidth)
+            th = int(page.tilelength)
+            cols = (w + tw - 1) // tw
+            for idx, (off, cnt) in enumerate(zip(offsets, counts)):
+                fh.seek(int(off))
+                blob = fh.read(int(cnt))
+                res = subprocess.run([str(lj92_bin)], input=blob, capture_output=True, check=True)
+                tile = np.frombuffer(res.stdout, dtype="<u2").reshape(th, tw)
+                tr = (idx // cols) * th
+                tc = (idx % cols) * tw
+                eh = min(th, h - tr)
+                ew = min(tw, w - tc)
+                out[tr:tr + eh, tc:tc + ew] = tile[:eh, :ew]
+        else:
+            row_cursor = 0
+            for off, cnt in zip(offsets, counts):
+                fh.seek(int(off))
+                blob = fh.read(int(cnt))
+                res = subprocess.run([str(lj92_bin)], input=blob, capture_output=True, check=True)
+                strip = np.frombuffer(res.stdout, dtype="<u2")
+                s_rows = min(h - row_cursor, strip.size // w)
+                out[row_cursor:row_cursor + s_rows, :] = strip[:s_rows * w].reshape(s_rows, w)
+                row_cursor += s_rows
+    return out
+
+
 def _read_dng_bayer_and_tags(dng_path: Path):
-    """Read raw Bayer uint16 array and TIFF/DNG tag dictionary from a DNG (including SubIFDs)."""
+    """Read raw Bayer uint16 array and TIFF/DNG tag dictionary from a DNG (including SubIFDs & LJ92)."""
     import tifffile
     with tifffile.TiffFile(dng_path) as tf:
-        page = tf.pages[0]
-        arr = page.asarray()
-        tags = {t.name: t.value for t in page.tags.values()}
+        best_page = tf.pages[0]
+        tags = {t.name: t.value for t in best_page.tags.values()}
         for p in tf.pages:
             if p.subifds:
                 for sp in p.subifds:
-                    if sp.shape[0] > arr.shape[0]:
-                        arr = sp.asarray()
+                    if sp.shape[0] > best_page.shape[0]:
+                        best_page = sp
                         st = {t.name: t.value for t in sp.tags.values()}
                         st.update({k: v for k, v in tags.items() if k not in st})
                         tags = st
+        try:
+            arr = best_page.asarray()
+        except ValueError as exc:
+            if "imagecodecs" in str(exc) or "COMPRESSION.JPEG" in str(exc):
+                arr = _decode_lj92_page(dng_path, best_page)
+            else:
+                raise
     return arr, tags
 
 
@@ -1072,6 +1144,8 @@ def main():
     ren.add_argument("--metadata-file", type=Path)
     ren.add_argument("--audio", type=Path, help="Optional WAV audio file (auto-detected if <clip>.wav exists)")
     ren.add_argument("--no-audio", action="store_true", help="Do not auto-mux companion WAV audio sidecar")
+    ren.add_argument("--encoder", choices=("auto", "prores_vt", "prores_ks", "dnxhr"), default="auto",
+                     help="FFmpeg video encoder: 'auto' (VideoToolbox hardware ProRes on macOS, multi-threaded prores_ks on Windows/Linux), 'prores_vt', 'prores_ks', or 'dnxhr' (10-bit DNxHR HQX)")
     ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
     ren.add_argument("--transfer", choices=("auto", "filmic", "logc", "rec709"), default="auto",

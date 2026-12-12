@@ -17,6 +17,9 @@
 
 #define TJE_IMPLEMENTATION
 #include "tiny_jpeg.h"
+#ifdef GPR_HAVE_TURBOJPEG
+#include <turbojpeg.h>
+#endif
 
 #include <libcamera/libcamera.h>
 #include <libcamera/control_ids.h>
@@ -1153,7 +1156,27 @@ static void encode_viewfinder_worker(MonitorState *mon) {
         }
 
         jpeg_buf.clear();
-        if (tje_encode_with_func(tje_append_vec, &jpeg_buf, 2, (int)w, (int)h, 3, rgb.data())) {
+        bool encoded_ok = false;
+#ifdef GPR_HAVE_TURBOJPEG
+        {
+            static thread_local tjhandle tj = tjInitCompress();
+            if (tj) {
+                unsigned char *tj_out = nullptr;
+                unsigned long tj_size = 0;
+                if (tjCompress2(tj, rgb.data(), (int)w, (int)w * 3, (int)h,
+                                TJPF_RGB, &tj_out, &tj_size, TJSAMP_420, 82,
+                                TJFLAG_FASTDCT) == 0 && tj_out && tj_size > 0) {
+                    jpeg_buf.assign(tj_out, tj_out + tj_size);
+                    encoded_ok = true;
+                }
+                if (tj_out) tjFree(tj_out);
+            }
+        }
+#endif
+        if (!encoded_ok) {
+            encoded_ok = tje_encode_with_func(tje_append_vec, &jpeg_buf, 2, (int)w, (int)h, 3, rgb.data()) != 0;
+        }
+        if (encoded_ok) {
             std::lock_guard<std::mutex> lk(mon->jpeg_mu);
             mon->latest_jpeg = jpeg_buf;
             mon->jpeg_seq++;
@@ -2275,8 +2298,13 @@ int main(int argc, char **argv) {
         }
         uint32_t black_adu = (output_sample_bits == 16) ? black_16 : (black_16 >> (16 - output_sample_bits));
 
-        /* Push every 3rd viewfinder frame (~8 fps) to the non-blocking JPEG monitor worker. */
-        if (listen_fd >= 0 && (seq_idx % 3U == 0U)) {
+        /* Push viewfinder frames to the non-blocking JPEG monitor worker (full 24fps with libjpeg-turbo, ~8fps fallback). */
+#ifdef GPR_HAVE_TURBOJPEG
+        constexpr uint32_t kVfStride = 1U;
+#else
+        constexpr uint32_t kVfStride = 3U;
+#endif
+        if (listen_fd >= 0 && (seq_idx % kVfStride == 0U)) {
             if (mon.focus_zoom.load()) {
                 auto rit = request->buffers().find(raw_stream);
                 if (rit != request->buffers().end()) {
