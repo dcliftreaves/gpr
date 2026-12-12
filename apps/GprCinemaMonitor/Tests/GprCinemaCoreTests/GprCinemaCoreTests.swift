@@ -50,4 +50,29 @@ final class GprCinemaCoreTests: XCTestCase {
         XCTAssertEqual(outA, [f1])
         XCTAssertEqual(outB, [f2])
     }
+
+    func testParseCube3DLutAndBuiltInFilmPacks() throws {
+        XCTAssertEqual(FilmLookEngine.builtInPacks.count, 6)
+        XCTAssertNil(FilmLookEngine.builtInPacks[0].cubeData)
+        XCTAssertEqual(FilmLookEngine.builtInPacks[1].badge, "2383")
+        XCTAssertEqual(FilmLookEngine.builtInPacks[1].cubeData?.count, 17 * 17 * 17 * 4 * 4)
+
+        let cubeText = """
+        # Test 2x2x2 identity .cube LUT
+        TITLE "Kodak Test"
+        LUT_3D_SIZE 2
+        0.0 0.0 0.0
+        1.0 0.0 0.0
+        0.0 1.0 0.0
+        1.0 1.0 0.0
+        0.0 0.0 1.0
+        1.0 0.0 1.0
+        0.0 1.0 1.0
+        1.0 1.0 1.0
+        """
+        let look = try CubeLutParser.parse(cubeText)
+        XCTAssertEqual(look.name, "Kodak Test")
+        XCTAssertEqual(look.dimension, 2)
+        XCTAssertEqual(look.cubeData?.count, 2 * 2 * 2 * 4 * 4)
+    }
 }
