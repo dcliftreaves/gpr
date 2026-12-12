@@ -719,6 +719,231 @@ def cmd_calibrate(args):
     }[args.cal_cmd](args)
 
 
+def _read_dng_bayer_and_tags(dng_path: Path):
+    """Read raw Bayer uint16 array and TIFF/DNG tag dictionary from a DNG (including SubIFDs)."""
+    import tifffile
+    with tifffile.TiffFile(dng_path) as tf:
+        page = tf.pages[0]
+        arr = page.asarray()
+        tags = {t.name: t.value for t in page.tags.values()}
+        for p in tf.pages:
+            if p.subifds:
+                for sp in p.subifds:
+                    if sp.shape[0] > arr.shape[0]:
+                        arr = sp.asarray()
+                        st = {t.name: t.value for t in sp.tags.values()}
+                        st.update({k: v for k, v in tags.items() if k not in st})
+                        tags = st
+    return arr, tags
+
+
+def _build_raw_meta_from_dng_tags(tags: dict, w: int, h: int, cfa: str, sample_bits: int,
+                                  black_level: float, white_level: float) -> dict:
+    """Build a valid gpr.raw_metadata.v1 dictionary from tifffile DNG tags (for LJ92/compressed DNGs)."""
+    def _srational_bytes(vals):
+        out = bytearray()
+        for v in vals:
+            num = int(round(float(v) * 10000.0))
+            out += struct.pack("<ii", num, 10000)
+        return bytes(out)
+
+    def _rational_bytes(vals):
+        out = bytearray()
+        for v in vals:
+            num = max(1, int(round(float(v) * 10000.0)))
+            out += struct.pack("<II", num, 10000)
+        return bytes(out)
+
+    def _tag_floats(val, default):
+        if val is None:
+            return default
+        if isinstance(val, (int, float)):
+            return [float(val)]
+        arr = np.asarray(val, dtype=np.float64).reshape(-1)
+        if arr.size % 2 == 0 and isinstance(val, tuple) and len(val) >= 2 and isinstance(val[0], (int, np.integer)):
+            # tifffile rational tuples (num, den, ...)
+            out = []
+            for i in range(0, arr.size, 2):
+                out.append(float(arr[i]) / max(1.0, float(arr[i + 1])))
+            return out
+        return [float(x) for x in arr]
+
+    import base64
+    def _rec(code, dtype, count, raw_bytes):
+        return {"tag": code, "type": dtype, "count": count, "data": base64.b64encode(raw_bytes).decode("ascii")}
+
+    cm1 = _tag_floats(tags.get("ColorMatrix1"), [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    if len(cm1) != 9:
+        cm1 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    asn = _tag_floats(tags.get("AsShotNeutral"), [1.0, 1.0, 1.0])
+    if len(asn) != 3:
+        asn = [1.0, 1.0, 1.0]
+    cfa_map = {"R": 0, "G": 1, "B": 2}
+    cfa_bytes = bytes(cfa_map[ch] for ch in cfa)
+    make = (str(tags.get("Make", "CinemaDNG")) + "\x00").encode("ascii", errors="ignore")
+    model = (str(tags.get("Model", "RAW")) + "\x00").encode("ascii", errors="ignore")
+    bl_i = max(0, int(round(black_level)))
+    wl_i = max(1, int(round(white_level)))
+    rec_list = [
+        _rec(271, 2, len(make), make),
+        _rec(272, 2, len(model), model),
+        _rec(33421, 3, 2, struct.pack("<HH", 2, 2)),
+        _rec(33422, 1, 4, cfa_bytes),
+        _rec(50706, 1, 4, bytes([1, 4, 0, 0])),
+        _rec(50714, 4, 1, struct.pack("<I", bl_i)),
+        _rec(50717, 4, 1, struct.pack("<I", wl_i)),
+        _rec(50721, 10, 9, _srational_bytes(cm1)),
+        _rec(50728, 5, 3, _rational_bytes(asn)),
+        _rec(50778, 3, 1, struct.pack("<H", 21)),  # D65
+    ]
+    return {
+        "schema": raw_media.SCHEMA,
+        "width": w,
+        "height": h,
+        "cfa": cfa,
+        "sample_bits": sample_bits,
+        "tags": rec_list,
+    }
+
+
+def cmd_ingest(args):
+    """Batch-ingest a CinemaDNG folder into a single calibrated, crash-proof .gvid clip."""
+    import numpy as np
+    if args.output.exists():
+        raise FileExistsError(f"Output already exists: {args.output}")
+    dng_dir = args.dng_dir
+    if not dng_dir.is_dir():
+        raise NotADirectoryError(f"CinemaDNG folder not found: {dng_dir}")
+    dng_files = sorted(
+        p for p in dng_dir.iterdir()
+        if p.is_file() and p.suffix.lower() == ".dng" and not p.name.startswith("._")
+    )
+    if not dng_files:
+        raise FileNotFoundError(f"No .dng files found in {dng_dir}")
+    if args.max_frames and args.max_frames > 0:
+        dng_files = dng_files[:args.max_frames]
+
+    t0 = time.monotonic()
+    arr0, tags0 = _read_dng_bayer_and_tags(dng_files[0])
+    h, w = int(arr0.shape[0]), int(arr0.shape[1])
+    bps_tag = int(tags0.get("BitsPerSample", 12))
+    sample_bits = bps_tag if bps_tag in (12, 14, 16) else 12
+    max_code = (1 << sample_bits) - 1
+    cfa_lut = {0: "R", 1: "G", 2: "B"}
+    cfa_pat = tags0.get("CFAPattern", (0, 1, 1, 2))
+    cfa = "".join(cfa_lut[int(v)] for v in cfa_pat)
+    bl_raw = tags0.get("BlackLevel", 0)
+    black_level = float(np.mean(bl_raw)) if isinstance(bl_raw, (tuple, list, np.ndarray)) else float(bl_raw)
+    wl_raw = tags0.get("WhiteLevel", max_code)
+    white_level = float(wl_raw[0]) if isinstance(wl_raw, (tuple, list, np.ndarray)) else float(wl_raw)
+    white_level = min(float(max_code), max(1.0, white_level))
+
+    # Extract full gpr.raw_metadata.v1 calibration (fallback to tifffile tags for LJ92 compressed DNGs)
+    try:
+        rmeta = raw_media.extract(dng_files[0], sample_bits)
+    except Exception:
+        rmeta = _build_raw_meta_from_dng_tags(tags0, w, h, cfa, sample_bits, black_level, white_level)
+
+    # Estimate empirical single-frame temporal noise sigma from frames 0 & 1 if auto-noise enabled
+    read_sigma = args.noise_read_sigma
+    noise_alpha = args.noise_alpha
+    if args.codec in ("an01", "an02") and read_sigma is None and not args.no_auto_noise and len(dng_files) >= 2:
+        a0 = np.where(arr0 > max_code, 0, arr0).astype(np.float64)
+        arr1, _ = _read_dng_bayer_and_tags(dng_files[1])
+        a1 = np.where(arr1 > max_code, 0, arr1).astype(np.float64)
+        diff = a1 - a0
+        bh, bw = max(1, h // 16), max(1, w // 16)
+        blocks = diff[:bh * 16, :bw * 16].reshape(bh, 16, bw, 16).transpose(0, 2, 1, 3)
+        blk_var = np.var(blocks, axis=(2, 3)) / 2.0
+        q_mask = blk_var <= np.percentile(blk_var, 20)
+        read_sigma = max(0.5, float(np.sqrt(max(float(np.median(blk_var[q_mask])), 0.25))))
+        if noise_alpha is None:
+            noise_alpha = 0.08 if sample_bits == 12 else (0.25 if sample_bits == 14 else 1.0)
+
+    capture = find_binary("gpr_capture_app", args.capture_bin)
+    with tempfile.TemporaryDirectory(prefix="gpr_ingest_") as td:
+        meta_path = Path(td) / "dng_cal.json"
+        meta_path.write_text(json.dumps(rmeta))
+        clip_meta_path = Path(td) / "clip_meta.json"
+        clip_meta = {
+            "source_kind": "cinemadng_ingest",
+            "source_dir": dng_dir.name,
+            "raw_metadata": rmeta,
+        }
+        if args.look:
+            clip_meta["look"] = stock_look.validate(json.loads(args.look.read_text()))
+        clip_meta_path.write_text(json.dumps(clip_meta))
+
+        cmd = [
+            str(capture),
+            "--input-stdin",
+            "--output", str(args.output),
+            "--width", str(w), "--height", str(h),
+            "--cfa", cfa, "--sample-bits", str(sample_bits),
+            "--codec", args.codec, "--quality", str(args.quality),
+            "--frames", str(len(dng_files)),
+            "--fps-num", str(args.fps), "--fps-den", "1",
+            "--queue", "4", "--submit-timeout-ms", "60000",
+            "--workspace-mib", "0",
+            "--source-metadata", str(meta_path),
+            "--clip-metadata", str(clip_meta_path),
+        ]
+        if args.codec in ("an01", "an02"):
+            cmd += [
+                "--black-level", str(max(0, int(round(black_level)))),
+                "--white-level", str(max(1, int(round(white_level)))),
+                "--step-sigma", f"{float(args.step_sigma):.4f}",
+            ]
+            if read_sigma is not None:
+                cmd += ["--noise-read-sigma", f"{float(read_sigma):.4f}"]
+            if noise_alpha is not None:
+                cmd += ["--noise-alpha", f"{float(noise_alpha):.5f}"]
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        in_bytes = 0
+        try:
+            for idx, dp in enumerate(dng_files):
+                in_bytes += dp.stat().st_size
+                arr = arr0 if idx == 0 else _read_dng_bayer_and_tags(dp)[0]
+                if arr.shape != (h, w):
+                    raise ValueError(f"Frame geometry mismatch in {dp.name}: {arr.shape} != {(h, w)}")
+                clean = np.where(arr > max_code, 0, arr).astype("<u2", copy=False)
+                proc.stdin.write(clean.tobytes())
+            proc.stdin.close()
+            proc.stdin = None
+        except BrokenPipeError:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            proc.stdin = None
+        out_s, err_s = proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"gpr_capture_app ingest failed ({proc.returncode}): {err_s.decode('utf-8', 'ignore')[-2000:]}")
+
+    out_bytes = args.output.stat().st_size
+    elapsed = time.monotonic() - t0
+    print(json.dumps({
+        "schema": "gpr.cam.ingest.v1",
+        "source_dir": str(dng_dir),
+        "output": str(args.output),
+        "codec": args.codec.upper(),
+        "width": w,
+        "height": h,
+        "cfa": cfa,
+        "sample_bits": sample_bits,
+        "fps": args.fps,
+        "frames": len(dng_files),
+        "input_dng_bytes": in_bytes,
+        "output_gvid_bytes": out_bytes,
+        "compression_ratio_vs_dng": round(in_bytes / max(1, out_bytes), 3),
+        "output_mb_s_at_fps": round((out_bytes / len(dng_files)) * args.fps / 1e6, 2),
+        "step_sigma": float(args.step_sigma) if args.codec in ("an01", "an02") else None,
+        "read_sigma_adu": round(float(read_sigma), 3) if read_sigma is not None else None,
+        "elapsed_s": round(elapsed, 3),
+    }, indent=2))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -904,10 +1129,25 @@ def main():
     ccp.add_argument("--base-metadata", type=Path)
     ccp.add_argument("--output", type=Path)
 
+    ing = sub.add_parser("ingest", help="Batch-ingest a CinemaDNG (.dng folder) into a single calibrated .gvid clip")
+    ing.add_argument("dng_dir", type=Path, help="Folder containing CinemaDNG .dng sequence")
+    ing.add_argument("--output", type=Path, required=True)
+    ing.add_argument("--codec", choices=("an02", "an01", "bl01", "vc5"), default="an02")
+    ing.add_argument("--quality", type=int, choices=range(6), default=4)
+    ing.add_argument("--fps", type=int, default=24)
+    ing.add_argument("--max-frames", type=int, default=0, help="Optional limit on number of frames to ingest (0 = all)")
+    ing.add_argument("--step-sigma", type=float, default=0.75, help="AN01/AN02 quantization step in noise sigma units (default 0.75)")
+    ing.add_argument("--noise-read-sigma", type=float, default=None, help="Override read noise std (ADU); auto-estimated if omitted")
+    ing.add_argument("--noise-alpha", type=float, default=None, help="Override shot-noise gain (ADU/e-)")
+    ing.add_argument("--no-auto-noise", action="store_true", help="Disable automatic temporal noise estimation from frames 0 & 1")
+    ing.add_argument("--look", type=Path, help="Optional gpr.look.v1 JSON to embed")
+    ing.add_argument("--capture-bin", type=Path)
+
     args = p.parse_args()
     {
         "record": cmd_record,
         "live": cmd_live,
+        "ingest": cmd_ingest,
         "inspect": cmd_inspect,
         "recover": cmd_recover,
         "export": cmd_export,

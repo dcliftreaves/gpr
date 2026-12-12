@@ -191,6 +191,11 @@ struct CinemaMonitorView: View {
                     assistButton("FALSE COL", active: cam.status?.falseColor == true) {
                         cam.sendControl([("false_color", (cam.status?.falseColor ?? false) ? "0" : "1")])
                     }
+                    let curView = (cam.status?.viewMode ?? "filmic").lowercased()
+                    assistButton(curView.uppercased(), active: curView != "rec709") {
+                        let next = (curView == "filmic") ? "logc" : (curView == "logc" ? "rec709" : "filmic")
+                        cam.sendControl([("view", next)])
+                    }
                     assistButton("ZEBRAS", active: cam.status?.zebras == true) {
                         cam.sendControl([("zebras", (cam.status?.zebras ?? false) ? "0" : "1")])
                     }

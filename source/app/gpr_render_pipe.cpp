@@ -374,14 +374,17 @@ struct RenderTables {
                 oetf_lut[i] = clampf(out, 0.0f, 1.0f);
             }
         } else if (look.transfer == TransferMode::Filmic) {
-            /* C1-continuous logarithmic highlight roll-off shoulder (knee=0.50, +4.5 stops headroom) -> Rec.709 */
-            const float knee = (look.highlight_knee > 0.1f && look.highlight_knee < 0.9f) ? look.highlight_knee : 0.50f;
+            /* Cinema soft-knee rational highlight shoulder (knee=0.25, +6 stops smooth headroom) -> Rec.709.
+             * Preserves 18% middle grey 1:1 while keeping sunlit whites (1.0..4.0 linear) in 79%..94%
+             * Rec.709 so bright feathers, clouds, and skin highlights never slam into a harsh edge. */
+            const float knee = (look.highlight_knee > 0.1f && look.highlight_knee < 0.85f) ? look.highlight_knee : 0.25f;
             const float span = 1.0f - knee;
             oetf_max_x = 16.0f;
             for (int i = 0; i <= kLutSize; ++i) {
                 float x = (oetf_max_x * (float)i) / (float)kLutSize;
                 if (x > knee) {
-                    x = knee + span * std::tanh(std::log1p((x - knee) / span));
+                    float over = x - knee;
+                    x = knee + span * (over / (over + span));
                 }
                 x = clampf(x, 0.0f, 1.0f);
                 float out = (x < 0.018f) ? (4.5f * x) : (1.099f * std::pow(x, 0.45f) - 0.099f);
@@ -567,10 +570,10 @@ static inline void grade_pixel_to_rgb48(float R, float G, float B,
     }
 
     if (look.transfer == TransferMode::Filmic) {
-        /* AgX/film-style highlight desaturation: bright highlights roll cleanly to white without hue skew */
+        /* Gentle AgX/film-style highlight desaturation starting softly above 0.40 linear */
         float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
-        if (lum > 0.65f) {
-            float desat = 1.0f / (1.0f + 0.55f * (lum - 0.65f));
+        if (lum > 0.40f) {
+            float desat = 1.0f / (1.0f + 0.35f * (lum - 0.40f));
             cr = lum + desat * (cr - lum);
             cg = lum + desat * (cg - lum);
             cb = lum + desat * (cb - lum);

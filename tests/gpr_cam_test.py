@@ -1147,6 +1147,47 @@ class GprCamTest(unittest.TestCase):
             mid_g = float(im_l[20:44, 8:24, 1].mean())
             self.assertAlmostEqual(mid_g, 0.391, delta=0.015)
 
+    def test_cinemadng_folder_ingest_roundtrip(self):
+        """Verify gpr_cam.py ingest packs a CinemaDNG folder into a single calibrated .gvid that inspects & renders cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dng_dir = root / "CINEPI_TEST_CLIP"
+            dng_dir.mkdir()
+            w, h, bits = 64, 64, 12
+            rng = np.random.default_rng(7)
+            for i in range(4):
+                arr = np.clip(256 + 1200 + rng.normal(0, 3.0, (h, w)), 0, 4095).astype("<u2")
+                tifffile.imwrite(
+                    dng_dir / f"frame_{i:04d}.dng",
+                    arr,
+                    photometric="cfa",
+                    extratags=[
+                        (33421, "H", 2, (2, 2), False),
+                        (33422, "B", 4, (2, 1, 1, 0), False),  # BGGR
+                        (50706, "B", 4, (1, 4, 0, 0), False),
+                        (50714, "I", 1, (256,), False),
+                        (50717, "I", 1, (4095,), False),
+                    ],
+                )
+            out_gvid = root / "ingested.gvid"
+            res = subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "ingest",
+                str(dng_dir), "--output", str(out_gvid),
+                "--codec", "an02", "--step-sigma", "0.75", "--fps", "24",
+                "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True, text=True)
+            info = json.loads(res.stdout)
+            self.assertEqual(info["frames"], 4)
+            self.assertEqual(info["codec"], "AN02")
+            self.assertGreater(info["compression_ratio_vs_dng"], 1.5)
+            # Verify clip inspects cleanly with 4 verified frames
+            insp = subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "inspect", str(out_gvid),
+            ], check=True, capture_output=True, text=True)
+            idata = json.loads(insp.stdout)
+            self.assertEqual(idata["frame_count"], 4)
+            self.assertTrue(idata["complete"])
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

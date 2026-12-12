@@ -41,9 +41,10 @@ ctest --preset raw-video-sdk -j4 --output-on-failure
 Use the unified **`tools/gpr_cam.py`** CLI for the full camera-to-Resolve workflow:
 
 ```sh
-# 1. Record a single crash-proof RAW clip (or launch the live phone/browser HUD with focus peaking!)
+# 1. Record a single crash-proof RAW clip, launch the live HUD, or batch-ingest an existing CinemaDNG folder
 python3 tools/gpr_cam.py record --codec an02 --output shot01.gvid --frames 120 --fps 24
 python3 tools/gpr_cam.py live --out-dir /mnt/ssd/takes --port 8080 --codec an02
+python3 tools/gpr_cam.py ingest ./CINEPI_DNG_FOLDER --output clip.gvid --codec an02 --step-sigma 0.75
 
 # 2. Inspect integrity, codec, calibration, and embedded look
 python3 tools/gpr_cam.py inspect shot01.gvid
@@ -72,7 +73,7 @@ python3 tools/gpr_cam.py calibrate compile-profile --dark dark.json --flat-field
 Ordered a **Raspberry Pi HQ Camera** or building a **CinePi** rig?
 - **One-Command Pi 5 Installer & `.deb` Builder:** Run `./tools/install_pi_hq.sh` (or `./tools/install_pi_hq.sh --build-deb --cinepi-redis 127.0.0.1:6379`) on Raspberry Pi OS Bookworm to install `gpr_libcamera_app`, `gpr-cam`, and the boot-time `:8080` Cinema Monitor service.
 - **Universal macOS + iPhone/iPad Cinema Monitor:** Open [`apps/GprCinemaMonitor/Package.swift`](apps/GprCinemaMonitor/Package.swift) in Xcode (or `swift run` on macOS) for a native SwiftUI cinema monitor over Wi-Fi, Ethernet, or USB-C tethering with Bonjour discovery, `1:1` RAW focus zoom, `5-ZONE` tilt meter, ARRI/SmallHD IRE False Color, Luma Waveform / RGB Histogram, and one-tap Takes download — or open `http://<pi-ip>:8080` in iPhone Safari and tap **Share → Add to Home Screen** for instant full-screen PWA monitoring.
-- Follow the **[Pi HQ Camera Quickstart](docs/stock-pi-hq-quickstart.md)** and **[CinePi Integration Guide](docs/stock-cinepi-integration.md)** (`--cinepi-redis` GPIO/OLED bridge & `<gpr/gpr_cinepi_sink.hpp>` C++ sink).
+- Follow the **[Pi HQ Camera Quickstart](docs/stock-pi-hq-quickstart.md)**, **[CinePi Integration Guide](docs/stock-cinepi-integration.md)** (`--cinepi-redis` GPIO/OLED bridge & `<gpr/gpr_cinepi_sink.hpp>` C++ sink), and the drop-in **[`contrib/cinepi-raw/`](contrib/cinepi-raw/README.md)** adapter.
 
 ---
 
