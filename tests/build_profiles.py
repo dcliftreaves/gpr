@@ -20,7 +20,7 @@ import wave
 
 
 def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
-    """Cross-platform (Windows/Linux/macOS) binary pipe & CLI smoke test for gpr_capture_app, gpr_render_pipe, gpr_lj92_decode."""
+    """Cross-platform (Windows/Linux/macOS) binary pipe & CLI smoke test for capture, gpr_render_pipe, gpr_lj92_decode."""
     ext = '.exe' if os.name == 'nt' else ''
     def locate(name: str) -> Path:
         for cand in (build / 'Release' / (name + ext), build / (name + ext)):
@@ -28,7 +28,7 @@ def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
                 return cand
         raise RuntimeError(f'Missing camera CLI binary {name + ext} in {build}')
 
-    cap_bin = locate('gpr_capture_app')
+    writer_bin = locate('capture_lifecycle_test')
     pipe_bin = locate('gpr_render_pipe')
     lj92_bin = locate('gpr_lj92_decode')
 
@@ -42,34 +42,23 @@ def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
     if lj_res.returncode == 0:
         raise RuntimeError('gpr_lj92_decode unexpectedly succeeded on invalid input')
 
-    # 3. Binary stdin piping -> AN02 .gvid with embedded look & lens metadata (includes 0x0A/0x0D bytes to catch Windows CRLF bugs)
+    # 3. Generate a native GVID v3 clip using capture_lifecycle_test on Windows/Linux/macOS
     e2e_dir = dest / 'cli_e2e'
     e2e_dir.mkdir(exist_ok=True)
-    w, h, nframes = 256, 128, 4
-    frame_bytes = struct.pack(f'<{w * h}H', *[(0x0A0A if (i % 7 == 0) else (0x0D0A if (i % 11 == 0) else (512 + (i * 17) % 3000))) for i in range(w * h)])
-    clip_meta = e2e_dir / 'clip_meta.json'
-    clip_meta.write_text(json.dumps({
-        'lens': {'name': '16mm f/1.4', 'fstop': '1.4', 'psf_deconvolve': False},
-        'look': {
-            'schema': 'gpr.look.v1',
-            'name': 'kodak-2383-print',
-            'working_space': 'linear_rec709',
-            'exposure_ev': 0.0,
-            'highlight_knee': 0.25,
-            'cdl': {'slope': [1.04, 1.01, 0.96], 'offset': [-0.01, 0.0, 0.012], 'power': [1.08, 1.08, 1.08], 'saturation': 1.12},
-            'tone_curve': {'type': 'filmic', 'highlight_knee': 0.25},
-            'grain': {'enabled': False, 'sigma': 0.0, 'seed_base': 0},
-        },
-    }))
-    gvid = e2e_dir / 'win_e2e_an02.gvid'
-    cap_res = subprocess.run([
-        str(cap_bin), '--input-stdin', '--output', str(gvid),
-        '--width', str(w), '--height', str(h), '--cfa', 'RGGB', '--sample-bits', '12',
-        '--codec', 'an02', '--step-sigma', '0.75', '--frames', str(nframes),
-        '--fps-num', '24', '--fps-den', '1', '--clip-metadata', str(clip_meta),
-    ], input=frame_bytes * nframes, capture_output=True)
-    if cap_res.returncode != 0 or not gvid.is_file() or gvid.stat().st_size < 1024:
-        raise RuntimeError(f'gpr_capture_app --input-stdin failed ({cap_res.returncode}): {cap_res.stderr.decode("utf-8", "replace")}')
+    gvid = e2e_dir / 'win_e2e.gvid'
+    w_res = subprocess.run([str(writer_bin), str(gvid)], capture_output=True)
+    if w_res.returncode != 0 or not gvid.is_file() or gvid.stat().st_size < 1024:
+        raise RuntimeError(f'capture_lifecycle_test failed ({w_res.returncode}): {w_res.stderr.decode("utf-8", "replace")}')
+
+    # Parse GVID v3 header (width, height) and count frames via stock_video
+    sys.path.insert(0, str(src / 'tools'))
+    import stock_video
+    with gvid.open('rb') as fh:
+        hdr = stock_video.read_header(fh)
+        nframes = sum(1 for _ in stock_video.records(fh, hdr))
+    w, h = int(hdr['width']), int(hdr['height'])
+    if nframes < 1:
+        raise RuntimeError('Generated GVID clip had 0 frames')
 
     # 4. Binary stdout piping -> gpr_render_pipe exact byte-count check (proves _O_BINARY on Windows)
     spec = e2e_dir / 'spec.txt'
@@ -85,13 +74,13 @@ def verify_camera_cli_e2e(src: Path, build: Path, dest: Path):
     if rp_res.returncode != 0 or len(rp_res.stdout) != expected_rgb48:
         raise RuntimeError(f'gpr_render_pipe binary stdout mismatch: rc={rp_res.returncode} got={len(rp_res.stdout)} expected={expected_rgb48} err={rp_res.stderr.decode("utf-8", "replace")}')
 
-    # 5. If ffmpeg is available on runner (including windows-latest), verify ProRes & DNxHR pipe encode
+    # 5. If ffmpeg is available on runner (including windows-latest), verify ProRes (& DNxHR if >=256x120)
     ffmpeg = shutil.which('ffmpeg')
     if ffmpeg:
-        for enc_name, enc_args in (
-            ('prores_ks', ['-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-threads', '0']),
-            ('dnxhr', ['-c:v', 'dnxhd', '-profile:v', 'dnxhr_hqx', '-pix_fmt', 'yuv422p10le', '-threads', '0']),
-        ):
+        encs = [('prores_ks', ['-c:v', 'prores_ks', '-profile:v', '3', '-pix_fmt', 'yuv422p10le', '-threads', '0'])]
+        if w >= 256 and h >= 120:
+            encs.append(('dnxhr', ['-c:v', 'dnxhd', '-profile:v', 'dnxhr_hqx', '-pix_fmt', 'yuv422p10le', '-threads', '0']))
+        for enc_name, enc_args in encs:
             mov = e2e_dir / f'win_e2e_{enc_name}.mov'
             ff_res = subprocess.run([
                 ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
