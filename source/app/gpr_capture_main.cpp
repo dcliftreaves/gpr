@@ -276,6 +276,9 @@ int main(int argc,char **argv) {
         uint32_t attempts=120,timeout=0;
         bool paced=false,leased=false,preview_from_encoder=false,preview_streamed=false,preview_sync_stages=false; Output output;
         std::string path, codec_name="vc5", clip_metadata_path, clip_metadata_buf;
+        bool has_anscombe_override=false;
+        int64_t black_level_ov=-1, white_level_ov=-1;
+        float noise_alpha_ov=-1.0f, noise_read_sigma_ov=-1.0f, step_sigma_ov=-1.0f;
         std::vector<std::string> inputs,metadata_paths,source_metadata;
         std::vector<std::string> preview_profiles;uint32_t preview_every=3,preview_delay=0,preview_fail_after=0;bool preview_option=false,preview_background=true;
         for (int a=1;a<argc;++a) {
@@ -316,9 +319,14 @@ int main(int argc,char **argv) {
                 if (v.size()!=4) throw std::runtime_error("CFA must have four letters");
                 std::memcpy(cfg.video.cfa,v.data(),4);
             }
+            else if (k=="--noise-alpha") { noise_alpha_ov=std::stof(v); has_anscombe_override=true; }
+            else if (k=="--noise-read-sigma") { noise_read_sigma_ov=std::stof(v); has_anscombe_override=true; }
+            else if (k=="--step-sigma") { step_sigma_ov=std::stof(v); has_anscombe_override=true; }
             else {
                 uint64_t n=integer(v);
                 if (k=="--width") cfg.video.width=uint32_t(n);
+                else if (k=="--black-level") { black_level_ov=int64_t(n); has_anscombe_override=true; }
+                else if (k=="--white-level") { white_level_ov=int64_t(n); has_anscombe_override=true; }
                 else if (k=="--sample-bits") cfg.video.sample_bits=uint32_t(n);
                 else if (k=="--height") cfg.video.height=uint32_t(n);
                 else if (k=="--quality") cfg.video.quality=uint32_t(n);
@@ -442,6 +450,15 @@ int main(int argc,char **argv) {
         if (output.preview_sync_stages && gpr_capture_set_encoder_wait(created,Output::wait_preview,&output))
             throw std::runtime_error("cannot configure encoder preview barrier");
 #endif
+        gpr_anscombe_params ap_override={};
+        if (has_anscombe_override) {
+            gpr_anscombe_default_params(cfg.video.sample_bits,&ap_override);
+            if (black_level_ov>=0) ap_override.black_level=uint32_t(black_level_ov);
+            if (white_level_ov>0) ap_override.white_level=uint32_t(white_level_ov);
+            if (noise_alpha_ov>0.0f) ap_override.gain_alpha=noise_alpha_ov;
+            if (noise_read_sigma_ov>0.0f) ap_override.read_sigma=noise_read_sigma_ov;
+            if (step_sigma_ov>0.0f) ap_override.step_sigma=step_sigma_ov;
+        }
         uint64_t setup_ns=now_ns()-setup_begin,begin=now_ns(),accepted=0,overruns=0,submit_ns=0;
         for (uint64_t i=0;i<attempts;++i) {
             uint64_t due=begin+i*1000000000ULL*cfg.video.fps_den/cfg.video.fps_num;
@@ -455,7 +472,10 @@ int main(int argc,char **argv) {
 #if GPR_CAPTURE_HAS_PREVIEW
             if (output.preview) output.source_for_frame[accepted].store(uint32_t(i%raw.size()),std::memory_order_release);
 #endif
-            uint64_t start=now_ns(); int error=gpr_capture_submit(capture.get(),&frame,timeout);
+            uint64_t start=now_ns();
+            int error=has_anscombe_override ?
+                gpr_capture_submit_anscombe(capture.get(),&frame,&ap_override,timeout) :
+                gpr_capture_submit(capture.get(),&frame,timeout);
             submit_ns+=now_ns()-start;
             if (error==GPR_CAPTURE_BUSY) ++overruns;
             else if (error) throw std::runtime_error("capture submit failed: "+std::to_string(error));

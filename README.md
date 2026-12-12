@@ -57,9 +57,9 @@ python3 tools/gpr_cam.py mount /mnt/ssd/takes /tmp/CinemaDNG_Reel --cfr-sync
 python3 tools/gpr_cam.py export shot01.gvid --out-dir ./shot01_dng --export-amf shot01.amf
 
 # 5. Stream-render a calibrated ProRes 422 HQ + synced PCM audio master via C++ gpr_render_pipe
-#    (Hamilton-Adams demosaic + DNG NoiseProfile 51041 5-frame Bayer temporal Wiener denoiser
-#     + OpcodeList3 lateral-CA + GainMap + spatially-varying 9-zone damped Richardson-Lucy PSF deconvolution)
-python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --demosaic ha --temporal-denoise 5f --psf imx477_16mm_profile.json --look look.json
+#    (Hamilton-Adams demosaic + highlight reconstruction + Filmic logarithmic shoulder or ARRI LogC3 (--transfer filmic|logc|rec709)
+#     + DNG NoiseProfile 51041 5-frame Bayer temporal Wiener denoiser + OpcodeList3 lateral-CA + GainMap + 9-zone PSF deconvolution)
+python3 tools/gpr_cam.py render shot01.gvid --output shot01_prores.mov --transfer filmic --demosaic ha --temporal-denoise 5f --psf imx477_16mm_profile.json --look look.json
 
 # 6. Optional: full DNG 1.4 sensor + lens physical calibration (dark/defects, tilt-immune radial GainMap, Dual-Illuminant ColorChecker, lateral CA, 9-zone pinhole PSF/MTF50)
 python3 tools/gpr_cam.py calibrate psf starfield_bl01.gvid --output psf.json

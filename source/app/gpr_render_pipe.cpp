@@ -35,6 +35,12 @@
 
 namespace {
 
+enum class TransferMode {
+    Rec709 = 0,
+    Filmic = 1,
+    LogC3  = 2,
+};
+
 struct LookSpec {
     float exposure_ev = 0.0f;
     float slope[3] = {1.0f, 1.0f, 1.0f};
@@ -44,6 +50,8 @@ struct LookSpec {
     float highlight_knee = 0.0f;
     float grain_sigma = 0.0f;
     uint64_t grain_seed = 0;
+    TransferMode transfer = TransferMode::Rec709;
+    bool highlight_recovery = false;
 };
 
 struct FrameCal {
@@ -350,22 +358,48 @@ struct RenderTables {
         const float exp_gain = std::pow(2.0f, look.exposure_ev);
         for (int c = 0; c < 3; ++c) {
             for (int i = 0; i <= kLutSize; ++i) {
-                float lin = (4.0f * (float)i) / (float)kLutSize;
+                float lin = (16.0f * (float)i) / (float)kLutSize;
                 float v = std::max(0.0f, lin * exp_gain * look.slope[c] + look.offset[c]);
                 cdl_lut[c][i] = (look.power[c] == 1.0f) ? v : std::pow(v, look.power[c]);
             }
         }
-        const float knee = look.highlight_knee;
-        oetf_max_x = (knee > 0.0f && knee < 1.0f) ? 16.0f : 1.0f;
-        for (int i = 0; i <= kLutSize; ++i) {
-            float x = (oetf_max_x * (float)i) / (float)kLutSize;
-            if (knee > 0.0f && knee < 1.0f && x > knee) {
-                float over = x - knee;
-                x = knee + (1.0f - knee) * over / (over + (1.0f - knee));
+        if (look.transfer == TransferMode::LogC3) {
+            /* ARRI LogC3 EI 800 logarithmic encoding (14+ stops headroom, 18% grey -> 0.391) */
+            oetf_max_x = 16.0f;
+            for (int i = 0; i <= kLutSize; ++i) {
+                float x = (oetf_max_x * (float)i) / (float)kLutSize;
+                float out = (x > 0.010591f)
+                    ? (0.247190f * std::log10(5.555556f * x + 0.052272f) + 0.385537f)
+                    : (5.367655f * x + 0.092809f);
+                oetf_lut[i] = clampf(out, 0.0f, 1.0f);
             }
-            x = clampf(x, 0.0f, 1.0f);
-            float out = (x < 0.018f) ? (4.5f * x) : (1.099f * std::pow(x, 0.45f) - 0.099f);
-            oetf_lut[i] = clampf(out, 0.0f, 1.0f);
+        } else if (look.transfer == TransferMode::Filmic) {
+            /* C1-continuous logarithmic highlight roll-off shoulder (knee=0.50, +4.5 stops headroom) -> Rec.709 */
+            const float knee = (look.highlight_knee > 0.1f && look.highlight_knee < 0.9f) ? look.highlight_knee : 0.50f;
+            const float span = 1.0f - knee;
+            oetf_max_x = 16.0f;
+            for (int i = 0; i <= kLutSize; ++i) {
+                float x = (oetf_max_x * (float)i) / (float)kLutSize;
+                if (x > knee) {
+                    x = knee + span * std::tanh(std::log1p((x - knee) / span));
+                }
+                x = clampf(x, 0.0f, 1.0f);
+                float out = (x < 0.018f) ? (4.5f * x) : (1.099f * std::pow(x, 0.45f) - 0.099f);
+                oetf_lut[i] = clampf(out, 0.0f, 1.0f);
+            }
+        } else {
+            const float knee = look.highlight_knee;
+            oetf_max_x = (knee > 0.0f && knee < 1.0f) ? 16.0f : 1.0f;
+            for (int i = 0; i <= kLutSize; ++i) {
+                float x = (oetf_max_x * (float)i) / (float)kLutSize;
+                if (knee > 0.0f && knee < 1.0f && x > knee) {
+                    float over = x - knee;
+                    x = knee + (1.0f - knee) * over / (over + (1.0f - knee));
+                }
+                x = clampf(x, 0.0f, 1.0f);
+                float out = (x < 0.018f) ? (4.5f * x) : (1.099f * std::pow(x, 0.45f) - 0.099f);
+                oetf_lut[i] = clampf(out, 0.0f, 1.0f);
+            }
         }
     }
 
@@ -376,8 +410,8 @@ struct RenderTables {
         }
     }
 
-    inline float eval_cdl(int c, float lin_0_4) const {
-        float pos = clampf(lin_0_4, 0.0f, 4.0f) * ((float)kLutSize * 0.25f);
+    inline float eval_cdl(int c, float lin_0_16) const {
+        float pos = clampf(lin_0_16, 0.0f, 16.0f) * ((float)kLutSize * 0.0625f);
         int idx = (int)pos;
         if (idx >= kLutSize) return cdl_lut[c][kLutSize];
         float frac = pos - (float)idx;
@@ -489,9 +523,22 @@ static inline void grade_pixel_to_rgb48(float R, float G, float B,
                                         const float mw[9], const LookSpec &look,
                                         const RenderTables &tbl, bool has_sat, bool has_grain,
                                         uint64_t g_base, uint32_t y, uint32_t x, uint16_t *dst3) {
-    float lr = clampf(mw[0] * R + mw[1] * G + mw[2] * B, 0.0f, 4.0f);
-    float lg = clampf(mw[3] * R + mw[4] * G + mw[5] * B, 0.0f, 4.0f);
-    float lb = clampf(mw[6] * R + mw[7] * G + mw[8] * B, 0.0f, 4.0f);
+    float lr = clampf(mw[0] * R + mw[1] * G + mw[2] * B, 0.0f, 16.0f);
+    float lg = clampf(mw[3] * R + mw[4] * G + mw[5] * B, 0.0f, 16.0f);
+    float lb = clampf(mw[6] * R + mw[7] * G + mw[8] * B, 0.0f, 16.0f);
+
+    if (look.highlight_recovery) {
+        /* Reconstruct single-channel sensor clips toward neutral white to eliminate magenta/cyan highlights */
+        float s_max = std::max(R, std::max(G, B));
+        if (s_max > 0.92f) {
+            float u = clampf((s_max - 0.92f) / 0.08f, 0.0f, 1.0f);
+            float t = u * u * (3.0f - 2.0f * u);
+            float hi = std::max(lr, std::max(lg, lb));
+            lr += t * (hi - lr);
+            lg += t * (hi - lg);
+            lb += t * (hi - lb);
+        }
+    }
 
     float cr = tbl.eval_cdl(0, lr);
     float cg = tbl.eval_cdl(1, lg);
@@ -502,6 +549,17 @@ static inline void grade_pixel_to_rgb48(float R, float G, float B,
         cr = std::max(0.0f, luma + look.saturation * (cr - luma));
         cg = std::max(0.0f, luma + look.saturation * (cg - luma));
         cb = std::max(0.0f, luma + look.saturation * (cb - luma));
+    }
+
+    if (look.transfer == TransferMode::Filmic) {
+        /* AgX/film-style highlight desaturation: bright highlights roll cleanly to white without hue skew */
+        float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+        if (lum > 0.65f) {
+            float desat = 1.0f / (1.0f + 0.55f * (lum - 0.65f));
+            cr = lum + desat * (cr - lum);
+            cg = lum + desat * (cg - lum);
+            cb = lum + desat * (cb - lum);
+        }
     }
 
     float or_v = tbl.eval_oetf(cr);
@@ -1024,6 +1082,8 @@ int main(int argc, char **argv) {
     const char *out_raw_path = nullptr;
     const char *demosaic_mode = "ha";
     const char *temporal_mode = "off";
+    const char *transfer_mode = "rec709";
+    const char *hr_mode = "auto";
     float temporal_strength = 1.0f;
     uint64_t slice_offset = 0, slice_size = 0;
     uint32_t slice_w = 0, slice_h = 0, slice_bits = 12;
@@ -1047,6 +1107,8 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--spec") && i + 1 < argc) spec_path = argv[++i];
         else if (!std::strcmp(argv[i], "--output-raw") && i + 1 < argc) out_raw_path = argv[++i];
         else if (!std::strcmp(argv[i], "--demosaic") && i + 1 < argc) demosaic_mode = argv[++i];
+        else if (!std::strcmp(argv[i], "--transfer") && i + 1 < argc) transfer_mode = argv[++i];
+        else if (!std::strcmp(argv[i], "--highlight-recovery") && i + 1 < argc) hr_mode = argv[++i];
         else if (!std::strcmp(argv[i], "--temporal-denoise") && i + 1 < argc) temporal_mode = argv[++i];
         else if (!std::strcmp(argv[i], "--temporal-strength") && i + 1 < argc) temporal_strength = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--dpc") && i + 1 < argc) {
@@ -1146,6 +1208,16 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "gpr_render_pipe: failed to read --spec %s\n", spec_path);
         return 1;
     }
+    if (!std::strcmp(transfer_mode, "filmic")) look.transfer = TransferMode::Filmic;
+    else if (!std::strcmp(transfer_mode, "logc") || !std::strcmp(transfer_mode, "logc3")) look.transfer = TransferMode::LogC3;
+    else if (!std::strcmp(transfer_mode, "rec709")) look.transfer = TransferMode::Rec709;
+    else {
+        std::fprintf(stderr, "gpr_render_pipe: unsupported --transfer %s (use filmic, logc, or rec709)\n", transfer_mode);
+        return 1;
+    }
+    if (!std::strcmp(hr_mode, "on") || !std::strcmp(hr_mode, "1")) look.highlight_recovery = true;
+    else if (!std::strcmp(hr_mode, "off") || !std::strcmp(hr_mode, "0")) look.highlight_recovery = false;
+    else look.highlight_recovery = (look.transfer != TransferMode::Rec709);
     psf.finalize();
 
     FileReaderCtx rctx{};
