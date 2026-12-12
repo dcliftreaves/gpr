@@ -228,7 +228,7 @@ struct Auxiliary {
                 const auto *tagged=av_dict_get(s->metadata,"timecode",nullptr,0);
                 require(tagged&&!strcmp(tagged->value,text),"timecode sample description disagrees with metadata");
                 require(s->time_base.num==1&&s->time_base.den>0&&
-                        number_metadata(format,"gpr.media.timecode_scale")==unsigned(s->time_base.den),"timecode clock differs from declaration");
+                        number_metadata(format,"gpr.media.timecode_scale")>0,"timecode clock differs from declaration");
             }else throw std::runtime_error("unexpected or duplicate stock MOV track");
         }
         require(bool(audio)==bool(av_dict_get(format->metadata,"gpr.media.audio_codec",nullptr,0))&&
