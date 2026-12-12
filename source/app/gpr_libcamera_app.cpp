@@ -983,9 +983,12 @@ static void encode_viewfinder_worker(MonitorState *mon) {
         float x = (float)i / 255.0f;
         float lin = (x <= 0.04045f) ? (x / 12.92f) : std::pow((x + 0.055f) / 1.055f, 2.4f);
         srgb_lin[i] = lin;
-        /* Filmic C1 logarithmic highlight shoulder (knee=0.45) -> Rec.709 */
+        /* Cinema soft-knee rational highlight shoulder (knee=0.25, +6 stops smooth headroom) -> Rec.709 */
         float xf = lin;
-        if (xf > 0.45f) xf = 0.45f + 0.55f * std::tanh(std::log1p((xf - 0.45f) / 0.55f));
+        if (xf > 0.25f) {
+            float over = xf - 0.25f;
+            xf = 0.25f + 0.75f * (over / (over + 0.75f));
+        }
         float of = (xf < 0.018f) ? (4.5f * xf) : (1.099f * std::pow(xf, 0.45f) - 0.099f);
         filmic_lut[i] = (uint8_t)std::min(255, std::max(0, (int)std::lround(of * 255.0f)));
         /* ARRI LogC3 EI 800 viewing curve */
