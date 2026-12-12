@@ -564,14 +564,41 @@ def cmd_render(args):
     grain = look.get("grain") or {}
     g_sigma = float(grain.get("sigma", 0.0)) if grain.get("enabled") else 0.0
     g_seed = int(grain.get("seed_base", 0))
+    tone_curve = look.get("tone_curve") if isinstance(look.get("tone_curve"), dict) else {}
+    h_knee = float(look.get("highlight_knee", tone_curve.get("highlight_knee", 0.0)))
+    resolved_transfer = args.transfer
+    if resolved_transfer == "auto":
+        tc_type = str(tone_curve.get("type", "filmic")).lower()
+        resolved_transfer = tc_type if tc_type in ("filmic", "logc", "rec709") else "filmic"
+
+    clip_meta = hdr.get("metadata") if isinstance(hdr.get("metadata"), dict) else {}
+    lens_meta = clip_meta.get("lens") if isinstance(clip_meta.get("lens"), dict) else {}
+    lens_name = str(lens_meta.get("name", ""))
+    lens_fstop = str(lens_meta.get("fstop", ""))
+    lens_correction_intent = bool(lens_meta.get("psf_deconvolve", True))
+
+    apply_shading = (not args.no_shading) and lens_correction_intent
+    apply_ca = (not args.no_ca) and lens_correction_intent
 
     psf_prof = None
     if getattr(args, "psf", None):
         raw_psf = json.loads(args.psf.read_text())
         psf_prof = raw_psf.get("psf_profile") if raw_psf.get("schema") == "gpr.camera_profile.v1" else raw_psf
-    elif isinstance(hdr.get("metadata"), dict) and hdr["metadata"].get("psf_profile"):
-        psf_prof = hdr["metadata"]["psf_profile"]
-    use_psf = bool(psf_prof and psf_prof.get("zone_kernels") and not args.no_psf)
+    elif clip_meta.get("psf_profile"):
+        psf_prof = clip_meta["psf_profile"]
+    elif lens_correction_intent and "16mm" in lens_name.lower():
+        for cand in (
+            REPO_ROOT / "calibration" / "imx477_16mm_profile.json",
+            REPO_ROOT / "calibration" / "imx477_profile.json",
+        ):
+            if cand.is_file():
+                try:
+                    raw_psf = json.loads(cand.read_text())
+                    psf_prof = raw_psf.get("psf_profile") if raw_psf.get("schema") == "gpr.camera_profile.v1" else raw_psf
+                    break
+                except Exception:
+                    pass
+    use_psf = bool(psf_prof and psf_prof.get("zone_kernels") and not args.no_psf and (bool(getattr(args, "psf", None)) or lens_correction_intent))
 
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as sf:
         spec_file = Path(sf.name)
@@ -580,14 +607,14 @@ def cmd_render(args):
             f"{cdl['slope'][0]:.6f} {cdl['slope'][1]:.6f} {cdl['slope'][2]:.6f} "
             f"{cdl['offset'][0]:.6f} {cdl['offset'][1]:.6f} {cdl['offset'][2]:.6f} "
             f"{cdl['power'][0]:.6f} {cdl['power'][1]:.6f} {cdl['power'][2]:.6f} "
-            f"{cdl['saturation']:.6f} {float(look.get('highlight_knee', 0.0)):.6f} "
+            f"{cdl['saturation']:.6f} {h_knee:.6f} "
             f"{g_sigma:.6f} {g_seed}\n"
         )
-        if not args.no_shading:
+        if apply_shading:
             for phase, rows, cols, vals in gain_maps:
                 v_str = " ".join(f"{float(v):.6f}" for v in vals)
                 sf.write(f"GAINMAP {phase} {rows} {cols} {v_str}\n")
-        if not args.no_ca:
+        if apply_ca:
             for pl, cx, cy, kr0, kr1, kr2, kr3, kt0, kt1 in warp_planes:
                 sf.write(
                     f"WARP {pl} {cx:.7f} {cy:.7f} "
@@ -613,10 +640,10 @@ def cmd_render(args):
             "--clip", str(args.clip),
             "--spec", str(spec_file),
             "--demosaic", str(args.demosaic),
-            "--transfer", str(args.transfer),
+            "--transfer", str(resolved_transfer),
             "--highlight-recovery", str(args.highlight_recovery),
             "--dpc", "off" if args.no_dpc else "on",
-            "--ca-correct", "off" if args.no_ca else "on",
+            "--ca-correct", "on" if apply_ca else "off",
             "--psf-deconvolve", "on" if use_psf else "off",
             "--psf-iters", str(args.psf_iters),
             "--temporal-denoise", str(args.temporal_denoise),
@@ -687,10 +714,14 @@ def cmd_render(args):
         "engine": "gpr_render_pipe_cpp",
         "demosaic": args.demosaic,
         "defect_pixel_correction": not args.no_dpc,
-        "lateral_ca_correction": bool(warp_planes) and not args.no_ca,
+        "lateral_ca_correction": bool(warp_planes) and apply_ca,
         "psf_deconvolution": use_psf,
+        "lens_correction": lens_correction_intent,
+        "lens_name": lens_name,
+        "lens_fstop": lens_fstop,
+        "transfer": resolved_transfer,
         "temporal_denoise": args.temporal_denoise,
-        "gain_map_planes": len(gain_maps) if not args.no_shading else 0,
+        "gain_map_planes": len(gain_maps) if apply_shading else 0,
         "clip": str(args.clip),
         "output": str(args.output),
         "codec": hdr["codec"],
@@ -1043,8 +1074,8 @@ def main():
     ren.add_argument("--no-audio", action="store_true", help="Do not auto-mux companion WAV audio sidecar")
     ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
-    ren.add_argument("--transfer", choices=("filmic", "logc", "rec709"), default="filmic",
-                     help="Highlight transfer curve: 'filmic' (logarithmic shoulder + highlight desat, default), 'logc' (ARRI LogC3 EI 800), or 'rec709'")
+    ren.add_argument("--transfer", choices=("auto", "filmic", "logc", "rec709"), default="auto",
+                     help="Highlight transfer curve: 'auto' (honors embedded .gvid look, defaults to filmic), 'filmic', 'logc' (ARRI LogC3), or 'rec709'")
     ren.add_argument("--highlight-recovery", choices=("auto", "on", "off"), default="auto",
                      help="Reconstruct single-channel clipped highlights toward neutral white (default 'auto': on for filmic/logc)")
     ren.add_argument("--temporal-denoise", choices=("off", "3f", "5f"), default="off",

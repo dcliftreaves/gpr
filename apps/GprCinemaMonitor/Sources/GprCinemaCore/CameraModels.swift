@@ -29,6 +29,8 @@ public struct CameraStatus: Codable, Equatable, Sendable {
     public var zebras: Bool
     public var awbLocked: Bool
     public var ettr: Bool
+    public var rawHighlightPct: Double?
+    public var ettrHint: String?
     public var cinepiRedis: Bool?
     public var calibratedProfile: String
     public var diskFreeBytes: UInt64
@@ -58,6 +60,8 @@ public struct CameraStatus: Codable, Equatable, Sendable {
         case psfIntent = "psf_intent"
         case sensorModel = "sensor_model"
         case awbLocked = "awb_locked"
+        case rawHighlightPct = "raw_highlight_pct"
+        case ettrHint = "ettr_hint"
         case cinepiRedis = "cinepi_redis"
         case calibratedProfile = "calibrated_profile"
         case diskFreeBytes = "disk_free_bytes"
