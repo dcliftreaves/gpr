@@ -20,6 +20,7 @@ public struct CameraStatus: Codable, Equatable, Sendable {
     public var focusZoom: Bool
     public var peaking: Bool
     public var falseColor: Bool?
+    public var viewMode: String?
     public var zebras: Bool
     public var awbLocked: Bool
     public var ettr: Bool
@@ -47,6 +48,7 @@ public struct CameraStatus: Codable, Equatable, Sendable {
         case focusBalance = "focus_balance"
         case focusZoom = "focus_zoom"
         case falseColor = "false_color"
+        case viewMode = "view_mode"
         case awbLocked = "awb_locked"
         case cinepiRedis = "cinepi_redis"
         case calibratedProfile = "calibrated_profile"

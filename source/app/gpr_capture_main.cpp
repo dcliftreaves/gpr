@@ -274,7 +274,7 @@ int main(int argc,char **argv) {
         cfg.metadata="{\"source_kind\":\"raw_fixture_replay\",\"calibration\":\"external_required\"}";
         cfg.metadata_size=std::strlen(static_cast<const char *>(cfg.metadata));
         uint32_t attempts=120,timeout=0;
-        bool paced=false,leased=false,preview_from_encoder=false,preview_streamed=false,preview_sync_stages=false; Output output;
+        bool paced=false,leased=false,input_stdin=false,preview_from_encoder=false,preview_streamed=false,preview_sync_stages=false; Output output;
         std::string path, codec_name="vc5", clip_metadata_path, clip_metadata_buf;
         bool has_anscombe_override=false;
         int64_t black_level_ov=-1, white_level_ov=-1;
@@ -302,6 +302,7 @@ int main(int argc,char **argv) {
             }
             if (k=="--paced") { paced=true; continue; }
             if (k=="--leased") { leased=true; continue; }
+            if (k=="--input-stdin") { input_stdin=true; continue; }
             if (k=="--fsync-each") { output.sync_each=true; continue; }
             if (k=="--preview-foreground") {preview_background=false;preview_option=true;continue;}
             if (k=="--preview-from-encoder") {preview_from_encoder=true;preview_option=true;continue;}
@@ -359,7 +360,8 @@ int main(int argc,char **argv) {
         }
         if (output.sync_each && output.writeback_bytes) throw std::runtime_error("choose fsync-each or asynchronous writeback");
         if (!metadata_paths.empty()) {
-            if (metadata_paths.size()!=inputs.size()) throw std::runtime_error("supply one calibration per RAW input");
+            if (input_stdin ? (metadata_paths.size()!=1) : (metadata_paths.size()!=inputs.size()))
+                throw std::runtime_error("supply one calibration per RAW input");
             for (const auto &file:metadata_paths) {
                 std::ifstream in(file,std::ios::binary|std::ios::ate);
                 if (!in || in.tellg()<=0 || in.tellg()>std::streamoff(GPR_GVID_METADATA_LIMIT-256))
@@ -387,7 +389,7 @@ int main(int argc,char **argv) {
         else if (codec_name=="an02" || codec_name=="AN02") std::memcpy(codec_fourcc,"AN02",4);
         else if (codec_name!="vc5" && codec_name!="VC5") throw std::runtime_error("unsupported --codec (use vc5, bl01, an01, or an02)");
         uint8_t header[64];
-        if (path.empty() || inputs.empty() || inputs.size()>16 || !attempts || attempts>1000000 ||
+        if (path.empty() || (!input_stdin && inputs.empty()) || inputs.size()>16 || !attempts || attempts>1000000 ||
             !cfg.max_inflight || cfg.max_inflight>16 ||
             gpr_gvid_write_header_codec(header,&cfg.video,codec_fourcc,cfg.metadata,cfg.metadata_size)) throw std::runtime_error("invalid configuration");
         cfg.stride_bytes=cfg.video.width*2;
@@ -424,7 +426,9 @@ int main(int argc,char **argv) {
         if (!preview_profiles.empty() || preview_option) throw std::runtime_error("this capture build has no preview component");
 #endif
         std::vector<std::vector<uint8_t>> raw;
-        for (const auto &input:inputs) raw.push_back(read_file(input,size_t(cfg.stride_bytes)*cfg.video.height,cfg.video.sample_bits));
+        if (!input_stdin) {
+            for (const auto &input:inputs) raw.push_back(read_file(input,size_t(cfg.stride_bytes)*cfg.video.height,cfg.video.sample_bits));
+        }
         for (const char *flag:{"GPR_STREAM_UNPACK","GPR_BAND_STREAM","GPR_CHANNEL_ASM",
                  "GPR_PIN_CHANNELS","GPR_DIRECT_BANDS","GPR_COMPACT_BANDS"}) setenv(flag,"1",1);
         output.completions.reserve(attempts);
@@ -459,18 +463,45 @@ int main(int argc,char **argv) {
             if (noise_read_sigma_ov>0.0f) ap_override.read_sigma=noise_read_sigma_ov;
             if (step_sigma_ov>0.0f) ap_override.step_sigma=step_sigma_ov;
         }
+        const size_t frame_bytes = size_t(cfg.stride_bytes)*cfg.video.height;
+        std::vector<uint8_t> stdin_buf;
+        if (input_stdin) {
+#ifdef _WIN32
+            _setmode(_fileno(stdin), _O_BINARY);
+#endif
+            stdin_buf.resize(frame_bytes);
+        }
         uint64_t setup_ns=now_ns()-setup_begin,begin=now_ns(),accepted=0,overruns=0,submit_ns=0;
         for (uint64_t i=0;i<attempts;++i) {
             uint64_t due=begin+i*1000000000ULL*cfg.video.fps_den/cfg.video.fps_num;
             if (paced) std::this_thread::sleep_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(due))));
-            auto &input=raw[i%raw.size()];
-            std::string metadata="{\"source_index\":"+std::to_string(i%raw.size())+",\"attempt_index\":"+std::to_string(i);
-            if (!source_metadata.empty()) metadata+=",\"raw_metadata\":"+source_metadata[i%raw.size()];
+            const uint8_t *frame_ptr = nullptr;
+            size_t frame_sz = 0;
+            size_t src_idx = 0;
+            if (input_stdin) {
+                size_t got = 0;
+                while (got < frame_bytes) {
+                    size_t nr = std::fread(stdin_buf.data() + got, 1, frame_bytes - got, stdin);
+                    if (nr == 0) break;
+                    got += nr;
+                }
+                if (got == 0) break;
+                if (got != frame_bytes) throw std::runtime_error("truncated stdin RAW frame");
+                frame_ptr = stdin_buf.data();
+                frame_sz = frame_bytes;
+                src_idx = 0;
+            } else {
+                src_idx = i % raw.size();
+                frame_ptr = raw[src_idx].data();
+                frame_sz = raw[src_idx].size();
+            }
+            std::string metadata="{\"source_index\":"+std::to_string(src_idx)+",\"attempt_index\":"+std::to_string(i);
+            if (!source_metadata.empty()) metadata+=",\"raw_metadata\":"+source_metadata[src_idx % source_metadata.size()];
             metadata+="}";
-            gpr_capture_frame frame={input.data(),input.size(),accepted,now_ns(),metadata.data(),metadata.size()};
-            if (leased) frame.release=release_replay_input;
+            gpr_capture_frame frame={frame_ptr,frame_sz,accepted,now_ns(),metadata.data(),metadata.size()};
+            if (leased && !input_stdin) frame.release=release_replay_input;
 #if GPR_CAPTURE_HAS_PREVIEW
-            if (output.preview) output.source_for_frame[accepted].store(uint32_t(i%raw.size()),std::memory_order_release);
+            if (output.preview) output.source_for_frame[accepted].store(uint32_t(src_idx),std::memory_order_release);
 #endif
             uint64_t start=now_ns();
             int error=has_anscombe_override ?

@@ -758,6 +758,7 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
       <button id="btnZones" onclick="toggleZones()">5-ZONE</button>
       <button id="btnPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAKING</button>
       <button id="btnFc" onclick="ctrl('false_color',state.false_color?0:1)">FALSE COL</button>
+      <button id="btnView" onclick="cycleView()">FILMIC</button>
       <button id="btnZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRAS</button>
       <button id="btnAwb" onclick="ctrl('awb_lock',state.awb_locked?0:1)">AWB LOCK</button>
       <button id="btnEttr" onclick="ctrl('ettr',state.ettr?0:1)">ETTR</button>
@@ -804,6 +805,11 @@ function toggleZones(){
   showZones=!showZones;
   document.getElementById('zoneGrid').style.display=showZones?'block':'none';
   document.getElementById('btnZones').className=showZones?'on':'';
+}
+function cycleView(){
+  const cur=(state.view_mode||'filmic');
+  const next=(cur==='filmic')?'logc':(cur==='logc'?'rec709':'filmic');
+  ctrl('view',next);
 }
 async function ctrl(k,v){
   await fetch(`/control?${k}=${encodeURIComponent(v)}`,{method:'POST'});
@@ -885,6 +891,9 @@ async function poll(){
     document.getElementById('zoomBadge').style.display=state.focus_zoom?'inline-block':'none';
     document.getElementById('btnPeak').className=state.peaking?'on':'';
     document.getElementById('btnFc').className=state.false_color?'on':'';
+    const vm=(state.view_mode||'filmic').toUpperCase();
+    document.getElementById('btnView').textContent=vm;
+    document.getElementById('btnView').className=(vm!=='REC709')?'on':'';
     document.getElementById('btnZebra').className=state.zebras?'on':'';
     document.getElementById('btnAwb').className=state.awb_locked?'on':'';
     document.getElementById('btnEttr').className=state.ettr?'on':'';
@@ -939,6 +948,7 @@ struct MonitorState {
     std::atomic<bool> focus_zoom{false};
     std::atomic<bool> peaking{true};
     std::atomic<bool> false_color{false};
+    std::atomic<int> view_mode{0}; /* 0=filmic, 1=logc, 2=rec709 */
     std::atomic<bool> zebras{false};
     std::atomic<bool> awb_locked{false};
     std::atomic<bool> ettr_highlight_safe{false};
@@ -964,6 +974,25 @@ static void encode_viewfinder_worker(MonitorState *mon) {
     std::vector<uint8_t> luma;
     std::vector<uint8_t> jpeg_buf;
     jpeg_buf.reserve(96 * 1024);
+
+    /* Precomputed sRGB->linear and Filmic/LogC3 viewing LUTs for the live :8080 monitor */
+    float srgb_lin[256];
+    uint8_t filmic_lut[256];
+    uint8_t logc_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        float x = (float)i / 255.0f;
+        float lin = (x <= 0.04045f) ? (x / 12.92f) : std::pow((x + 0.055f) / 1.055f, 2.4f);
+        srgb_lin[i] = lin;
+        /* Filmic C1 logarithmic highlight shoulder (knee=0.45) -> Rec.709 */
+        float xf = lin;
+        if (xf > 0.45f) xf = 0.45f + 0.55f * std::tanh(std::log1p((xf - 0.45f) / 0.55f));
+        float of = (xf < 0.018f) ? (4.5f * xf) : (1.099f * std::pow(xf, 0.45f) - 0.099f);
+        filmic_lut[i] = (uint8_t)std::min(255, std::max(0, (int)std::lround(of * 255.0f)));
+        /* ARRI LogC3 EI 800 viewing curve */
+        float ol = (lin > 0.010591f) ? (0.247190f * std::log10(5.555556f * lin + 0.052272f) + 0.385537f)
+                                     : (5.367655f * lin + 0.092809f);
+        logc_lut[i] = (uint8_t)std::min(255, std::max(0, (int)std::lround(ol * 255.0f)));
+    }
 
     while (!mon->quit.load()) {
         uint32_t w = 0, h = 0, stride = 0;
@@ -1008,9 +1037,29 @@ static void encode_viewfinder_worker(MonitorState *mon) {
                 hr[r >> 3]++; hg[g >> 3]++; hb[b >> 3]++;
                 uint8_t yy = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
                 lum[x] = yy;
-                dst[x * 3 + 0] = r;
-                dst[x * 3 + 1] = g;
-                dst[x * 3 + 2] = b;
+                const int vm = mon->view_mode.load(std::memory_order_relaxed);
+                if (vm == 0) {
+                    /* Filmic highlight roll-off + gentle highlight desaturation */
+                    uint8_t fr = filmic_lut[r], fg = filmic_lut[g], fb = filmic_lut[b];
+                    if (yy > 192U) {
+                        int d = (int)(yy - 192U);
+                        int fy = (77 * fr + 150 * fg + 29 * fb) >> 8;
+                        fr = (uint8_t)(fr + ((fy - (int)fr) * d) / 160);
+                        fg = (uint8_t)(fg + ((fy - (int)fg) * d) / 160);
+                        fb = (uint8_t)(fb + ((fy - (int)fb) * d) / 160);
+                    }
+                    dst[x * 3 + 0] = fr;
+                    dst[x * 3 + 1] = fg;
+                    dst[x * 3 + 2] = fb;
+                } else if (vm == 1) {
+                    dst[x * 3 + 0] = logc_lut[r];
+                    dst[x * 3 + 1] = logc_lut[g];
+                    dst[x * 3 + 2] = logc_lut[b];
+                } else {
+                    dst[x * 3 + 0] = r;
+                    dst[x * 3 + 1] = g;
+                    dst[x * 3 + 2] = b;
+                }
             }
         }
 
@@ -1766,6 +1815,7 @@ int main(int argc, char **argv) {
                                 std::string zm = query_param(uri, "zoom");
                                 std::string pk = query_param(uri, "peaking");
                                 std::string fc = query_param(uri, "false_color");
+                                std::string vm = query_param(uri, "view");
                                 std::string zb = query_param(uri, "zebras");
                                 std::string aw = query_param(uri, "awb_lock");
                                 std::string et = query_param(uri, "ettr");
@@ -1777,6 +1827,9 @@ int main(int argc, char **argv) {
                                 if (!zm.empty()) mon.focus_zoom.store(zm != "0");
                                 if (!pk.empty()) mon.peaking.store(pk != "0");
                                 if (!fc.empty()) mon.false_color.store(fc != "0");
+                                if (vm == "filmic" || vm == "0") mon.view_mode.store(0);
+                                else if (vm == "logc" || vm == "1") mon.view_mode.store(1);
+                                else if (vm == "rec709" || vm == "2") mon.view_mode.store(2);
                                 if (!zb.empty()) mon.zebras.store(zb != "0");
                                 if (!aw.empty()) { mon.awb_locked.store(aw != "0"); mon.controls_dirty.store(true); }
                                 if (!et.empty()) { mon.ettr_highlight_safe.store(et != "0"); mon.controls_dirty.store(true); }
@@ -1861,7 +1914,7 @@ int main(int argc, char **argv) {
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
                                     "\"focus_score\":%.2f,\"focus_zones\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"focus_balance\":%.3f,"
-                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
+                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"view_mode\":\"%s\",\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
                                     "\"cinepi_redis\":%s,\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
@@ -1875,6 +1928,7 @@ int main(int argc, char **argv) {
                                     mon.focus_zoom.load() ? "true" : "false",
                                     mon.peaking.load() ? "true" : "false",
                                     mon.false_color.load() ? "true" : "false",
+                                    (mon.view_mode.load() == 0 ? "filmic" : (mon.view_mode.load() == 1 ? "logc" : "rec709")),
                                     mon.zebras.load() ? "true" : "false",
                                     mon.awb_locked.load() ? "true" : "false",
                                     mon.ettr_highlight_safe.load() ? "true" : "false",
