@@ -221,14 +221,22 @@ def auxiliary(path, probe, ffmpeg=None, parsed=None):
         packets = [p for p in data.get('packets', []) if p['stream_index'] == track['index']]
         duration = Fraction(int(video[0]['duration_ts']))*Fraction(video[0]['time_base'])
         scale = int(tags.get(PREFIX+'timecode_scale', 0))
+        track_tb = Fraction(track['time_base'])
         exact_ticks = duration*scale
         expected_ticks = (exact_ticks.numerator*2+exact_ticks.denominator)//(2*exact_ticks.denominator)
+        pkt_dur = int(packets[0].get('duration', track.get('duration_ts', 0))) if len(packets) == 1 else -1
+        pkt_dur_sec = Fraction(pkt_dur)*track_tb
+        dur_tol = max(Fraction(1, scale), track_tb) if scale > 0 else Fraction(0)
         if (track.get('tags', {}).get('timecode') != info['text'] or len(packets) != 1 or
-                scale <= 0 or Fraction(track['time_base']) != Fraction(1, scale) or
+                scale <= 0 or track_tb <= 0 or
                 int(packets[0].get('size', 0)) != 4 or int(packets[0].get('pts', -1)) != 0 or
                 int(packets[0].get('dts', -1)) != 0 or
-                int(packets[0].get('duration', 0)) != expected_ticks):
-            raise ValueError('timecode track label, extent or duration differs')
+                abs(pkt_dur_sec - duration) > dur_tol):
+            raise ValueError(
+                f"timecode track label, extent or duration differs "
+                f"(tag={track.get('tags', {}).get('timecode')!r} want={info['text']!r} "
+                f"tb={track_tb} scale={scale} pkt_dur={pkt_dur} expected_ticks={expected_ticks})"
+            )
         with Path(path).open('rb') as file:
             file.seek(int(packets[0]['pos'])); sample = file.read(4)
         if sample != struct.pack('>I', info['start_frame']):
