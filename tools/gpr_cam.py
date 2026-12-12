@@ -100,6 +100,16 @@ def cmd_record(args):
                 cmd += ["--source-metadata", args.source_metadata]
             if clip_meta_path:
                 cmd += ["--clip-metadata", clip_meta_path]
+            if getattr(args, "black_level", None) is not None:
+                cmd += ["--black-level", args.black_level]
+            if getattr(args, "white_level", None) is not None:
+                cmd += ["--white-level", args.white_level]
+            if getattr(args, "noise_alpha", None) is not None:
+                cmd += ["--noise-alpha", args.noise_alpha]
+            if getattr(args, "noise_read_sigma", None) is not None:
+                cmd += ["--noise-read-sigma", args.noise_read_sigma]
+            if args.codec in ("an01", "an02") and getattr(args, "step_sigma", None) is not None:
+                cmd += ["--step-sigma", args.step_sigma]
             if args.paced:
                 cmd.append("--paced")
             res = run(cmd)
@@ -603,6 +613,8 @@ def cmd_render(args):
             "--clip", str(args.clip),
             "--spec", str(spec_file),
             "--demosaic", str(args.demosaic),
+            "--transfer", str(args.transfer),
+            "--highlight-recovery", str(args.highlight_recovery),
             "--dpc", "off" if args.no_dpc else "on",
             "--ca-correct", "off" if args.no_ca else "on",
             "--psf-deconvolve", "on" if use_psf else "off",
@@ -723,7 +735,11 @@ def main():
     r.add_argument("--height", type=int, default=0)
     r.add_argument("--shutter-us", type=int, default=0, help="Manual shutter speed in microseconds (0 = AE)")
     r.add_argument("--gain", type=float, default=0.0, help="Manual analogue gain (0 = AGC)")
-    r.add_argument("--step-sigma", type=float, default=0.50, help="AN01 quantization step in noise sigma units")
+    r.add_argument("--step-sigma", type=float, default=0.50, help="AN01/AN02 quantization step in noise sigma units")
+    r.add_argument("--noise-alpha", type=float, default=None, help="Calibrated shot-noise slope (ADU/e-) for AN01/AN02 fixture replay")
+    r.add_argument("--noise-read-sigma", type=float, default=None, help="Calibrated read-noise std (ADU) for AN01/AN02 fixture replay")
+    r.add_argument("--black-level", type=int, default=None, help="Sensor black level (ADU) override for AN01/AN02 fixture replay")
+    r.add_argument("--white-level", type=int, default=None, help="Sensor white level (ADU) override for AN01/AN02 fixture replay")
     r.add_argument("--http-port", type=int, default=0, help="Optional HTTP port for live browser viewfinder")
     r.add_argument("--audio-device", default="", help="Optional ALSA audio device for synchronized WAV sidecar")
     r.add_argument("--prefer-16bit", action="store_true", help="Keep 16-bit RP1 CFE words instead of native 12-bit")
@@ -802,6 +818,10 @@ def main():
     ren.add_argument("--no-audio", action="store_true", help="Do not auto-mux companion WAV audio sidecar")
     ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
+    ren.add_argument("--transfer", choices=("filmic", "logc", "rec709"), default="filmic",
+                     help="Highlight transfer curve: 'filmic' (logarithmic shoulder + highlight desat, default), 'logc' (ARRI LogC3 EI 800), or 'rec709'")
+    ren.add_argument("--highlight-recovery", choices=("auto", "on", "off"), default="auto",
+                     help="Reconstruct single-channel clipped highlights toward neutral white (default 'auto': on for filmic/logc)")
     ren.add_argument("--temporal-denoise", choices=("off", "3f", "5f"), default="off",
                      help="Physics-guided DNG NoiseProfile (51041) Bayer temporal Wiener filter ('off', '3f', or '5f')")
     ren.add_argument("--temporal-strength", type=float, default=1.0,

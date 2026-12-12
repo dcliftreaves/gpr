@@ -1091,6 +1091,62 @@ class GprCamTest(unittest.TestCase):
             # Verify damping prevents ringing blow-up on the dark background
             self.assertLess(float(np.mean(im_on[50:94, 10:30, 1])), float(np.mean(im_off[50:94, 10:30, 1])) + 0.01)
 
+    def test_filmic_logc_highlight_recovery_and_calibrated_an02_cli(self):
+        """Verify highlight reconstruction eliminates magenta clipping, LogC3 maps 18% grey to ~0.391,
+        and gpr_capture_app/gpr_cam.py accept calibrated AN02 noise flags."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            w, h, bits = 64, 64, 12
+            # Left half: 18% linear mid-grey; Right half: daylight-WB clipped highlight (G=4095, R=2400, B=2600)
+            raw = np.zeros((h, w), dtype="<u2")
+            raw[:, :32] = int(round(256 + 0.18 * (4095 - 256)))
+            # BGGR: (0,0)=B, (0,1)=G, (1,0)=G, (1,1)=R
+            raw[0::2, 32::2] = 2800  # B (~0.66)
+            raw[0::2, 33::2] = 4095  # G (1.00 clipped!)
+            raw[1::2, 32::2] = 4095  # G (1.00 clipped!)
+            raw[1::2, 33::2] = 2600  # R (~0.61)
+            raw_p = root / "hl.raw"
+            raw.tofile(raw_p)
+
+            # Verify calibrated AN02 CLI flags work and step=1.0 is smaller than step=0.5
+            clip_05 = root / "hl_05.gvid"
+            clip_10 = root / "hl_10.gvid"
+            for clip, step in ((clip_05, "0.50"), (clip_10, "1.00")):
+                subprocess.run([
+                    sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                    "--input", str(raw_p), "--output", str(clip),
+                    "--width", str(w), "--height", str(h),
+                    "--cfa", "BGGR", "--sample-bits", str(bits),
+                    "--codec", "an02", "--frames", "1", "--fps", "24",
+                    "--black-level", "256", "--white-level", "4095",
+                    "--noise-alpha", "0.08", "--noise-read-sigma", "2.26", "--step-sigma", step,
+                    "--workspace-mib", "0", "--capture-bin", str(args.capture),
+                ], check=True, capture_output=True)
+            self.assertLessEqual(clip_10.stat().st_size, clip_05.stat().st_size)
+
+            # Render with daylight WB [2.4, 1.0, 1.8]: strict rec709 vs filmic vs logc
+            sp = root / "hl_spec.txt"
+            sp.write_text(
+                "LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0\n"
+                "FRAME 256.0 4095.0 2.4 1.0 1.8 1 0 0 0 1 0 0 0 1 1.0e-5 1.0e-8\n"
+            )
+            out_filmic = root / "filmic.rgb48"
+            out_logc = root / "logc.rgb48"
+            subprocess.run([str(args.render_pipe), "--clip", str(clip_05), "--spec", str(sp),
+                            "--transfer", "filmic", "--output-raw", str(out_filmic)], check=True, capture_output=True)
+            subprocess.run([str(args.render_pipe), "--clip", str(clip_05), "--spec", str(sp),
+                            "--transfer", "logc", "--output-raw", str(out_logc)], check=True, capture_output=True)
+
+            im_f = np.fromfile(out_filmic, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+            im_l = np.fromfile(out_logc, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+            # Highlight recovery + filmic desat must neutralize the clipped highlight (R ~= G ~= B, no magenta cast!)
+            hl_rgb = im_f[20:44, 42:56].mean(axis=(0, 1))
+            self.assertLess(abs(hl_rgb[0] - hl_rgb[1]), 0.02)
+            self.assertLess(abs(hl_rgb[2] - hl_rgb[1]), 0.02)
+            # LogC3 must map 18% linear mid-grey (G channel, WB=1.0) to ARRI LogC3 ~0.391
+            mid_g = float(im_l[20:44, 8:24, 1].mean())
+            self.assertAlmostEqual(mid_g, 0.391, delta=0.015)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
