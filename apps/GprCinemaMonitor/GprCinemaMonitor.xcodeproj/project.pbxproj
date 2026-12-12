@@ -1,0 +1,369 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA0100010000000000000001 /* CameraConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200010000000000000001 /* CameraConnection.swift */; };
+		AA0100020000000000000001 /* CameraModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200020000000000000001 /* CameraModels.swift */; };
+		AA0100030000000000000001 /* FilmLookEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200030000000000000001 /* FilmLookEngine.swift */; };
+		AA0100040000000000000001 /* CinemaMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200040000000000000001 /* CinemaMonitorView.swift */; };
+		AA0100050000000000000001 /* GprCinemaMonitorApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200050000000000000001 /* GprCinemaMonitorApp.swift */; };
+		AA0100060000000000000001 /* ScopeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200060000000000000001 /* ScopeViews.swift */; };
+		AA0100070000000000000001 /* GprCinemaCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA0200080000000000000001 /* GprCinemaCore.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AA0900010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AA0500010000000000000001;
+			remoteInfo = GprCinemaCore;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		AA0A00010000000000000001 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		AA0200010000000000000001 /* CameraConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraConnection.swift; sourceTree = "<group>"; };
+		AA0200020000000000000001 /* CameraModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraModels.swift; sourceTree = "<group>"; };
+		AA0200030000000000000001 /* FilmLookEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilmLookEngine.swift; sourceTree = "<group>"; };
+		AA0200040000000000000001 /* CinemaMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CinemaMonitorView.swift; sourceTree = "<group>"; };
+		AA0200050000000000000001 /* GprCinemaMonitorApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GprCinemaMonitorApp.swift; sourceTree = "<group>"; };
+		AA0200060000000000000001 /* ScopeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScopeViews.swift; sourceTree = "<group>"; };
+		AA0200070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA0200080000000000000001 /* GprCinemaCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = GprCinemaCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0200090000000000000001 /* GprCinemaMonitor.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GprCinemaMonitor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA0300010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0300020000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100070000000000000001 /* GprCinemaCore.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA0400010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AA0400020000000000000001 /* Sources */,
+				AA0400050000000000000001 /* AppSupport */,
+				AA0400060000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA0400020000000000000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				AA0400030000000000000001 /* GprCinemaCore */,
+				AA0400040000000000000001 /* GprCinemaMonitor */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA0400030000000000000001 /* GprCinemaCore */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200010000000000000001 /* CameraConnection.swift */,
+				AA0200020000000000000001 /* CameraModels.swift */,
+				AA0200030000000000000001 /* FilmLookEngine.swift */,
+			);
+			path = GprCinemaCore;
+			sourceTree = "<group>";
+		};
+		AA0400040000000000000001 /* GprCinemaMonitor */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200040000000000000001 /* CinemaMonitorView.swift */,
+				AA0200050000000000000001 /* GprCinemaMonitorApp.swift */,
+				AA0200060000000000000001 /* ScopeViews.swift */,
+			);
+			path = GprCinemaMonitor;
+			sourceTree = "<group>";
+		};
+		AA0400050000000000000001 /* AppSupport */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200070000000000000001 /* Info.plist */,
+			);
+			path = AppSupport;
+			sourceTree = "<group>";
+		};
+		AA0400060000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200080000000000000001 /* GprCinemaCore.framework */,
+				AA0200090000000000000001 /* GprCinemaMonitor.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA0500010000000000000001 /* GprCinemaCore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0800020000000000000001 /* Build configuration list for PBXNativeTarget "GprCinemaCore" */;
+			buildPhases = (
+				AA0600010000000000000001 /* Sources */,
+				AA0300010000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GprCinemaCore;
+			productName = GprCinemaCore;
+			productReference = AA0200080000000000000001 /* GprCinemaCore.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		AA0500020000000000000001 /* GprCinemaMonitor */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0800030000000000000001 /* Build configuration list for PBXNativeTarget "GprCinemaMonitor" */;
+			buildPhases = (
+				AA0600020000000000000001 /* Sources */,
+				AA0300020000000000000001 /* Frameworks */,
+				AA0A00010000000000000001 /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AA0B00010000000000000001 /* PBXTargetDependency */,
+			);
+			name = GprCinemaMonitor;
+			productName = GprCinemaMonitor;
+			productReference = AA0200090000000000000001 /* GprCinemaMonitor.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = AA0800010000000000000001 /* Build configuration list for PBXProject "GprCinemaMonitor" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA0400010000000000000001;
+			productRefGroup = AA0400060000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA0500010000000000000001 /* GprCinemaCore */,
+				AA0500020000000000000001 /* GprCinemaMonitor */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA0600010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100010000000000000001 /* CameraConnection.swift in Sources */,
+				AA0100020000000000000001 /* CameraModels.swift in Sources */,
+				AA0100030000000000000001 /* FilmLookEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA0600020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100040000000000000001 /* CinemaMonitorView.swift in Sources */,
+				AA0100050000000000000001 /* GprCinemaMonitorApp.swift in Sources */,
+				AA0100060000000000000001 /* ScopeViews.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA0B00010000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AA0500010000000000000001 /* GprCinemaCore */;
+			targetProxy = AA0900010000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AA0700010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA0700020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AA0700030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MACH_O_TYPE = staticlib;
+				PRODUCT_BUNDLE_IDENTIFIER = org.gpr.GprCinemaCore;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		AA0700040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MACH_O_TYPE = staticlib;
+				PRODUCT_BUNDLE_IDENTIFIER = org.gpr.GprCinemaCore;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		AA0700050000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = AppSupport/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.gpr.GprCinemaMonitor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		AA0700060000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = AppSupport/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.gpr.GprCinemaMonitor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0800010000000000000001 /* Build configuration list for PBXProject "GprCinemaMonitor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0700010000000000000001 /* Debug */,
+				AA0700020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0800020000000000000001 /* Build configuration list for PBXNativeTarget "GprCinemaCore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0700030000000000000001 /* Debug */,
+				AA0700040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0800030000000000000001 /* Build configuration list for PBXNativeTarget "GprCinemaMonitor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0700050000000000000001 /* Debug */,
+				AA0700060000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AA0000010000000000000001 /* Project object */;
+}

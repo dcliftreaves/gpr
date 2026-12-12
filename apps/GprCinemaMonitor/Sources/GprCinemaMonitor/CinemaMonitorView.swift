@@ -963,6 +963,11 @@ public struct CinemaMonitorView: View {
                     scopeEngine.ingest(frame: img, mode: scopeMode)
                 }
             }
+            .onChange(of: cam.status?.ettrHint) { _, newHint in
+                if let h = newHint, !h.isEmpty {
+                    showToast(h)
+                }
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -974,6 +979,10 @@ public struct CinemaMonitorView: View {
                     }
                     assistPill("ZEBRA", active: cam.status?.zebras == true) {
                         cam.sendControl([("zebras", (cam.status?.zebras ?? false) ? "0" : "1")])
+                    }
+                    assistPill("ETTR", active: cam.status?.ettr == true) {
+                        cam.sendControl([("ettr", "lock")])
+                        showToast("METERING 12-BIT RAW ETTR…")
                     }
                     assistPill("5-ZONE", active: showFiveZones) {
                         showFiveZones.toggle()

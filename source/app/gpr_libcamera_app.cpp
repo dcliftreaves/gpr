@@ -960,6 +960,9 @@ struct MonitorState {
     std::atomic<bool> zebras{false};
     std::atomic<bool> awb_locked{false};
     std::atomic<bool> ettr_highlight_safe{false};
+    std::atomic<bool> ettr_request_lock{false};
+    std::atomic<float> raw_highlight_pct{0.0f};
+    std::string ettr_hint;
     std::atomic<bool> cinepi_redis_connected{false};
     std::atomic<uint32_t> manual_shutter_us{0};
     std::atomic<int32_t> manual_gain_x100{0};
@@ -1618,7 +1621,7 @@ int main(int argc, char **argv) {
             char buf[512];
             std::snprintf(buf, sizeof(buf),
                 "{\"schema\":\"gpr.look.v1\",\"name\":\"%s\",\"working_space\":\"linear_rec709\","
-                "\"exposure_ev\":0.0,\"cdl\":{\"slope\":%s,\"offset\":%s,\"power\":%s,\"saturation\":%.3f},"
+                "\"exposure_ev\":0.0,\"highlight_knee\":0.25,\"cdl\":{\"slope\":%s,\"offset\":%s,\"power\":%s,\"saturation\":%.3f},"
                 "\"tone_curve\":{\"type\":\"filmic\",\"highlight_knee\":0.25},"
                 "\"grain\":{\"enabled\":false,\"sigma\":0.0,\"seed_base\":0}}",
                 name, slope, offset, power, sat);
@@ -1930,7 +1933,19 @@ int main(int argc, char **argv) {
                                 }
                                 if (!zb.empty()) mon.zebras.store(zb != "0");
                                 if (!aw.empty()) { mon.awb_locked.store(aw != "0"); mon.controls_dirty.store(true); }
-                                if (!et.empty()) { mon.ettr_highlight_safe.store(et != "0"); mon.controls_dirty.store(true); }
+                                if (!et.empty()) {
+                                    if (et == "lock") {
+                                        mon.ettr_highlight_safe.store(true);
+                                        mon.ettr_request_lock.store(true);
+                                    } else {
+                                        mon.ettr_highlight_safe.store(et != "0");
+                                        if (et == "0") {
+                                            std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                                            mon.ettr_hint.clear();
+                                        }
+                                        mon.controls_dirty.store(true);
+                                    }
+                                }
                                 if (!sh.empty()) { mon.manual_shutter_us.store((uint32_t)std::strtoul(sh.c_str(), nullptr, 10)); mon.controls_dirty.store(true); }
                                 if (!gn.empty()) { mon.manual_gain_x100.store((int32_t)std::lround(std::strtof(gn.c_str(), nullptr) * 100.0f)); mon.controls_dirty.store(true); }
                                 if (!cd.empty() && !mon.is_recording.load()) {
@@ -1953,7 +1968,7 @@ int main(int argc, char **argv) {
                                 const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
                                 send_all(cfd, ok, std::strlen(ok));
                             } else if (uri.rfind("/status", 0) == 0) {
-                                std::string cstr, cname, lkstr, lname, lfstop;
+                                std::string cstr, cname, lkstr, lname, lfstop, ehint;
                                 {
                                     std::lock_guard<std::mutex> lk(mon.ctrl_mu);
                                     cstr = mon.codec_str;
@@ -1961,6 +1976,7 @@ int main(int argc, char **argv) {
                                     lkstr = mon.active_look_id;
                                     lname = mon.lens_name;
                                     lfstop = mon.lens_fstop;
+                                    ehint = mon.ettr_hint;
                                 }
                                 const char *sensor_label = (camera_id_str.find("imx477") != std::string::npos) ? "Sony IMX477 (12.3MP)"
                                     : ((camera_id_str.find("imx585") != std::string::npos) ? "Sony IMX585 (STARVIS 2)"
@@ -2019,7 +2035,7 @@ int main(int argc, char **argv) {
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
                                     "\"focus_score\":%.2f,\"focus_zones\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"focus_balance\":%.3f,"
-                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"view_mode\":\"%s\",\"look\":\"%s\",\"lens\":\"%s\",\"fstop\":\"%s\",\"psf_intent\":%s,\"sensor_model\":\"%s\",\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
+                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"view_mode\":\"%s\",\"look\":\"%s\",\"lens\":\"%s\",\"fstop\":\"%s\",\"psf_intent\":%s,\"sensor_model\":\"%s\",\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,\"raw_highlight_pct\":%.1f,\"ettr_hint\":\"%s\","
                                     "\"cinepi_redis\":%s,\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
@@ -2040,6 +2056,8 @@ int main(int argc, char **argv) {
                                     mon.zebras.load() ? "true" : "false",
                                     mon.awb_locked.load() ? "true" : "false",
                                     mon.ettr_highlight_safe.load() ? "true" : "false",
+                                    (double)mon.raw_highlight_pct.load(),
+                                    ehint.c_str(),
                                     mon.cinepi_redis_connected.load() ? "true" : "false",
                                     cam_prof.active ? cam_prof.name.c_str() : "",
                                     (unsigned long long)free_b, est_min);
@@ -2377,6 +2395,87 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> dlk(done_mu);
                 done_cv.notify_all();
                 return;
+            }
+        }
+
+        /* 1-Tap RAW 12-bit ETTR Lock: measure 99.8th-percentile highlight ceiling & lock manual exposure (180° priority) */
+        if (mon.ettr_request_lock.exchange(false)) {
+            auto rit = request->buffers().find(raw_stream);
+            if (rit != request->buffers().end()) {
+                const auto &rp = rit->second->planes()[0];
+                size_t rlen = rp.offset + rp.length;
+                void *raddr = ::mmap(nullptr, rlen, PROT_READ, MAP_SHARED, rp.fd.get(), 0);
+                if (raddr != MAP_FAILED) {
+                    const uint8_t *base = static_cast<const uint8_t *>(raddr) + rp.offset;
+                    uint32_t hist256[256]{};
+                    uint32_t total_s = 0;
+                    const uint32_t white_val = (output_sample_bits == 16U) ? 65535U : ((1U << output_sample_bits) - 1U);
+                    const uint32_t denom = (white_val > black_adu) ? (white_val - black_adu) : 1U;
+                    for (uint32_t y = 0; y < raw_height; y += 8) {
+                        const uint8_t *row = base + (size_t)y * raw_stride;
+                        if (mapped.packed_csi2p) {
+                            for (uint32_t x = 0; x + 1 < raw_width; x += 8) {
+                                size_t bo = (size_t)(x / 2) * 3;
+                                uint32_t p0 = ((uint32_t)row[bo] << 4) | (row[bo + 2] & 0x0FU);
+                                uint32_t v = (p0 > black_adu) ? (p0 - black_adu) : 0U;
+                                uint32_t b = std::min(255U, (v * 255U) / denom);
+                                hist256[b]++;
+                                total_s++;
+                            }
+                        } else {
+                            const uint16_t *r16 = reinterpret_cast<const uint16_t *>(row);
+                            for (uint32_t x = 0; x < raw_width; x += 8) {
+                                uint32_t p0 = shift_16_to_12 ? ((uint32_t)r16[x] >> 4) : (uint32_t)r16[x];
+                                uint32_t v = (p0 > black_adu) ? (p0 - black_adu) : 0U;
+                                uint32_t b = std::min(255U, (v * 255U) / denom);
+                                hist256[b]++;
+                                total_s++;
+                            }
+                        }
+                    }
+                    ::munmap(raddr, rlen);
+
+                    /* Find 99.8th percentile raw highlight level */
+                    uint32_t target_cnt = (uint32_t)(total_s * 0.998);
+                    uint32_t acc = 0, p998_bin = 255;
+                    for (uint32_t i = 0; i < 256; ++i) {
+                        acc += hist256[i];
+                        if (acc >= target_cnt) { p998_bin = i; break; }
+                    }
+                    float p998 = std::max(0.015f, (float)p998_bin / 255.0f);
+                    mon.raw_highlight_pct.store(p998 * 100.0f);
+
+                    /* Solve for 94% raw highlight ceiling with 180° cinema shutter priority */
+                    float ratio = std::min(8.0f, std::max(0.125f, 0.94f / p998));
+                    uint32_t live_fps = std::max(1U, mon.target_fps.load());
+                    double period_us = 1000000.0 / (double)live_fps;
+                    double sh_180 = period_us * 0.5;
+                    double cur_sh = (exp_us > 50) ? (double)exp_us : sh_180;
+                    double cur_gn = (ag_val > 0.5f) ? (double)ag_val : 1.0;
+                    double target_ev = cur_sh * cur_gn * (double)ratio;
+
+                    double new_sh = sh_180;
+                    double new_gn = target_ev / sh_180;
+                    std::string hint;
+                    if (new_gn < 1.0) {
+                        new_gn = 1.0;
+                        new_sh = std::max(100.0, std::min(sh_180, target_ev));
+                        hint = "ETTR LOCKED · ADD ND / STOP DOWN";
+                    } else if (new_gn > 8.0) {
+                        new_gn = 8.0;
+                        new_sh = std::max(sh_180, std::min(period_us - 500.0, target_ev / 8.0));
+                        hint = "ETTR LOCKED · OPEN IRIS";
+                    } else {
+                        hint = "ETTR LOCKED (180°)";
+                    }
+                    mon.manual_shutter_us.store((uint32_t)std::lround(new_sh));
+                    mon.manual_gain_x100.store((int32_t)std::lround(new_gn * 100.0));
+                    mon.controls_dirty.store(true);
+                    {
+                        std::lock_guard<std::mutex> lk(mon.ctrl_mu);
+                        mon.ettr_hint = hint;
+                    }
+                }
             }
         }
 
