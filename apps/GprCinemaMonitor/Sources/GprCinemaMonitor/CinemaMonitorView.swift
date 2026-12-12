@@ -18,18 +18,19 @@ private enum ActiveDrawer: Equatable {
 }
 
 private enum AspectGuide: String, CaseIterable, Identifiable {
-    case off = "OFF"
+    case openGate = "OPEN GATE"
     case scope239 = "2.39:1"
     case flat185 = "1.85:1"
     case uhd169 = "16:9"
     case open43 = "4:3"
     case vertical916 = "9:16"
+    case off = "OFF"
 
     var id: String { rawValue }
 
     var ratio: CGFloat? {
         switch self {
-        case .off: return nil
+        case .openGate, .off: return nil
         case .scope239: return 2.39
         case .flat185: return 1.85
         case .uhd169: return 16.0 / 9.0
@@ -211,12 +212,12 @@ public struct CinemaMonitorView: View {
                         .scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
 
-                    // True aspect-ratio cinema matte & frame guides computed on the exact fitted video rect
-                    if let targetRatio = aspectGuide.ratio {
+                    // True aspect-ratio cinema matte & composition guides (Thirds/Crosshair work even in Open Gate / OFF!)
+                    if aspectGuide.ratio != nil || showThirds || showCrosshair {
                         aspectGuideOverlay(
                             containerSize: geo.size,
                             videoAspect: CGFloat(img.width) / max(1, CGFloat(img.height)),
-                            guideRatio: targetRatio
+                            guideRatio: aspectGuide.ratio
                         )
                     }
                 } else {
@@ -392,7 +393,7 @@ public struct CinemaMonitorView: View {
                     }
 
                     telemetryPill(
-                        label: (cam.status?.psfIntent ?? true) ? "LENS·PSF" : "LENS",
+                        label: "LENS",
                         value: cam.status?.lens ?? "16mm f/1.4",
                         accent: .white,
                         active: activeDrawer == .lens
@@ -649,8 +650,8 @@ public struct CinemaMonitorView: View {
             let sensorName = cam.status?.sensorModel ?? "Sony IMX477 (12.3MP)"
             let curLens = cam.status?.lens ?? "16mm f/1.4"
             let curFstop = cam.status?.fstop ?? "1.4"
-            let psfOn = cam.status?.psfIntent ?? true
-            drawerShell(title: "LENS ANNOTATION & OPTICAL PSF INTENT  ·  SENSOR: \(sensorName.uppercased()) (READ-ONLY)") {
+            let corrOn = cam.status?.psfIntent ?? true
+            drawerShell(title: "LENS ANNOTATION & CORRECTION  ·  SENSOR: \(sensorName.uppercased())") {
                 VStack(alignment: .leading, spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 7) {
@@ -660,14 +661,14 @@ public struct CinemaMonitorView: View {
                                     showToast("Lens tagged in .gvid: \(l)")
                                 }
                             }
-                            pillChoice(psfOn ? "PSF DECONV: ON" : "PSF DECONV: OFF", selected: psfOn) {
-                                cam.sendControl([("psf", psfOn ? "0" : "1")])
-                                showToast(psfOn ? "PSF Deconvolution tag OFF" : "PSF Deconvolution tag ON")
+                            pillChoice(corrOn ? "LENS CORRECTION: ON" : "LENS CORRECTION: OFF", selected: corrOn) {
+                                cam.sendControl([("psf", corrOn ? "0" : "1")])
+                                showToast(corrOn ? "Lens correction tag OFF" : "Lens correction tag ON")
                             }
                         }
                     }
                     HStack(spacing: 6) {
-                        Text("APERTURE TAG:")
+                        Text("APERTURE:")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.55))
                         ForEach(["1.4", "2.0", "2.8", "4.0", "5.6", "8.0", "11"], id: \.self) { f in
@@ -675,6 +676,10 @@ public struct CinemaMonitorView: View {
                                 cam.sendControl([("fstop", f)])
                             }
                         }
+                        Spacer()
+                        Text("Applies calibrated distortion, shading & optical sharpness in post (RAW untouched).")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white.opacity(0.5))
                     }
                 }
             }
@@ -886,15 +891,29 @@ public struct CinemaMonitorView: View {
 
     private var bottomDock: some View {
         HStack(alignment: .bottom, spacing: 10) {
+            let clipM = ExposureClipMetrics.compute(from: cam.status)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(scopeMode.rawValue)
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Text("AVG \(clipM.avgIRE)%")
+                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
                     Spacer()
-                    Text(String(format: "F %.1f", cam.status?.focusScore ?? 0))
-                        .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.green)
+                    if clipM.highlightClipPct > 0.2 {
+                        Text(String(format: "CLIP %.1f%%", clipM.highlightClipPct))
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.red)
+                    } else if clipM.shadowCrushPct > 1.5 {
+                        Text(String(format: "BLK %.1f%%", clipM.shadowCrushPct))
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                    } else {
+                        Text("EXP OK")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.green)
+                    }
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) { expandScope.toggle() }
                     } label: {
@@ -905,7 +924,7 @@ public struct CinemaMonitorView: View {
                     .buttonStyle(.plain)
                 }
                 ScopeCanvasView(status: cam.status, mode: scopeMode, showLabels: expandScope)
-                    .frame(width: expandScope ? 340 : 195, height: expandScope ? 128 : 64)
+                    .frame(width: expandScope ? 340 : 210, height: expandScope ? 128 : 66)
                     .onTapGesture { scopeMode = scopeMode.next }
             }
             .padding(8)
@@ -961,17 +980,17 @@ public struct CinemaMonitorView: View {
 
     // MARK: - 5-Zone Overlay, Settings (Buried Manual IP), & Takes Sheet
 
-    private func aspectGuideOverlay(containerSize: CGSize, videoAspect: CGFloat, guideRatio: CGFloat) -> some View {
+    private func aspectGuideOverlay(containerSize: CGSize, videoAspect: CGFloat, guideRatio: CGFloat?) -> some View {
         let contAspect = containerSize.width / max(1, containerSize.height)
         let vidW = contAspect > videoAspect ? containerSize.height * videoAspect : containerSize.width
         let vidH = contAspect > videoAspect ? containerSize.height : containerSize.width / max(0.01, videoAspect)
-        let guideW = min(vidW, vidH * guideRatio)
-        let guideH = min(vidH, vidW / max(0.01, guideRatio))
+        let effectiveRatio = guideRatio ?? videoAspect
+        let guideW = min(vidW, vidH * effectiveRatio)
+        let guideH = min(vidH, vidW / max(0.01, effectiveRatio))
         let padX = max(0, (vidW - guideW) * 0.5)
         let padY = max(0, (vidH - guideH) * 0.5)
 
         return ZStack {
-            // Translucent cinema letterbox / pillarbox matte strictly inside the fitted video rect
             VStack(spacing: 0) {
                 if padY > 0.5 {
                     Color.black.opacity(0.62).frame(width: vidW, height: padY)
@@ -981,8 +1000,10 @@ public struct CinemaMonitorView: View {
                         Color.black.opacity(0.62).frame(width: padX, height: guideH)
                     }
                     ZStack {
-                        Rectangle()
-                            .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                        if guideRatio != nil {
+                            Rectangle()
+                                .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                        }
                         if showThirds {
                             HStack(spacing: 0) {
                                 Spacer()

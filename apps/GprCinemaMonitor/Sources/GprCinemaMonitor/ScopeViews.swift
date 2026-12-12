@@ -4,23 +4,73 @@ import SwiftUI
 
 enum ScopeMode: String, CaseIterable {
     case waveform = "WAVEFORM"
+    case histogram = "HISTOGRAM"
     case parade = "RGB PARADE"
-    case histogram = "RGB HIST"
 
     var next: ScopeMode {
         switch self {
-        case .waveform: return .parade
-        case .parade: return .histogram
-        case .histogram: return .waveform
+        case .waveform: return .histogram
+        case .histogram: return .parade
+        case .parade: return .waveform
         }
     }
 }
 
-/// Pro SmallHD/Resolve-style Luma Waveform, RGB Parade, and RGB Overlay Histogram.
+struct ExposureClipMetrics {
+    let shadowCrushPct: Double
+    let highlightClipPct: Double
+    let avgIRE: Int
+
+    static func compute(from status: CameraStatus?) -> ExposureClipMetrics {
+        guard let s = status, let hr = s.histR, let hg = s.histG, let hb = s.histB, hr.count == 32 else {
+            return ExposureClipMetrics(shadowCrushPct: 0, highlightClipPct: 0, avgIRE: 0)
+        }
+        let total = max(1, hr.reduce(0, +) + hg.reduce(0, +) + hb.reduce(0, +))
+        let crush = hr[0] + hg[0] + hb[0]
+        let clip = hr[31] + hg[31] + hb[31]
+        var weighted = 0.0
+        for i in 0..<32 {
+            weighted += Double(i) * Double(hr[i] + hg[i] + hb[i])
+        }
+        let avg = Int((weighted / Double(total) / 31.0 * 100.0).rounded())
+        return ExposureClipMetrics(
+            shadowCrushPct: Double(crush) * 100.0 / Double(total),
+            highlightClipPct: Double(clip) * 100.0 / Double(total),
+            avgIRE: avg
+        )
+    }
+}
+
+/// Pro Cinema Scopes: Phosphor Luma Waveform, Smooth Luma+RGB Histogram with Clip Indicators, and RGB Parade.
 struct ScopeCanvasView: View {
     let status: CameraStatus?
     let mode: ScopeMode
     var showLabels: Bool = false
+
+    private func smoothCurvePath(points: [CGPoint], closeAtBottom bottomY: CGFloat?, leftX: CGFloat, rightX: CGFloat) -> Path {
+        var path = Path()
+        guard points.count >= 2 else { return path }
+        if let by = bottomY {
+            path.move(to: CGPoint(x: leftX, y: by))
+            path.addLine(to: points[0])
+        } else {
+            path.move(to: points[0])
+        }
+        for i in 0..<(points.count - 1) {
+            let p0 = points[i]
+            let p1 = points[i + 1]
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            path.addQuadCurve(to: mid, control: p0)
+        }
+        if let last = points.last {
+            path.addLine(to: last)
+        }
+        if let by = bottomY {
+            path.addLine(to: CGPoint(x: rightX, y: by))
+            path.closeSubpath()
+        }
+        return path
+    }
 
     var body: some View {
         Canvas { ctx, size in
@@ -28,9 +78,9 @@ struct ScopeCanvasView: View {
             let w = max(1, size.width - leftPad)
             let h = max(1, size.height)
 
-            // Graticule: 95% red clip, 75%, 50%, 25%, 5% blue crush
+            // Graticule: 95% red clip, 75%, 50% mid-grey, 25%, 5% blue crush
             let lines: [(CGFloat, Color, String)] = [
-                (0.05, Color.red.opacity(0.45), "95"),
+                (0.05, Color.red.opacity(0.48), "95"),
                 (0.25, Color.white.opacity(0.14), "75"),
                 (0.50, Color.white.opacity(0.22), "50"),
                 (0.75, Color.white.opacity(0.14), "25"),
@@ -56,7 +106,6 @@ struct ScopeCanvasView: View {
             case .waveform:
                 if let lo = s.wfMin, let av = s.wfAvg, let hi = s.wfMax, lo.count == 32 {
                     let cw = w / 32.0
-                    // 1. Filled phosphor min..max envelope ribbon
                     var env = Path()
                     for i in 0..<32 {
                         let x = leftPad + (CGFloat(i) + 0.5) * cw
@@ -71,12 +120,11 @@ struct ScopeCanvasView: View {
                     }
                     env.closeSubpath()
                     ctx.fill(env, with: .linearGradient(
-                        Gradient(colors: [Color.yellow.opacity(0.35), Color.green.opacity(0.30), Color.teal.opacity(0.18)]),
+                        Gradient(colors: [Color.yellow.opacity(0.36), Color.green.opacity(0.30), Color.teal.opacity(0.18)]),
                         startPoint: CGPoint(x: 0, y: 0),
                         endPoint: CGPoint(x: 0, y: h)
                     ))
 
-                    // 2. Per-column phosphor bars + amber/red highlight clip caps
                     for i in 0..<32 {
                         let x0 = leftPad + CGFloat(i) * cw + 1
                         let bw = max(1.2, cw - 2)
@@ -89,19 +137,56 @@ struct ScopeCanvasView: View {
                                      with: .color(Color.red))
                         } else if hi[i] >= 218 {
                             ctx.fill(Path(CGRect(x: x0, y: max(0, yHi - 1), width: bw, height: 2.0)),
-                                     with: .color(Color.yellow.opacity(0.9)))
+                                     with: .color(Color.yellow.opacity(0.92)))
                         }
                     }
 
-                    // 3. Crisp phosphor-green average trace curve
-                    var avgPath = Path()
-                    for i in 0..<32 {
-                        let x = leftPad + (CGFloat(i) + 0.5) * cw
-                        let yAv = h - (CGFloat(av[i]) / 255.0) * h
-                        if i == 0 { avgPath.move(to: CGPoint(x: x, y: yAv)) }
-                        else { avgPath.addLine(to: CGPoint(x: x, y: yAv)) }
+                    let avgPts = (0..<32).map { i in
+                        CGPoint(x: leftPad + (CGFloat(i) + 0.5) * cw, y: h - (CGFloat(av[i]) / 255.0) * h)
                     }
-                    ctx.stroke(avgPath, with: .color(Color.green.opacity(0.95)), lineWidth: 1.6)
+                    let avgPath = smoothCurvePath(points: avgPts, closeAtBottom: nil, leftX: leftPad, rightX: size.width)
+                    ctx.stroke(avgPath, with: .color(Color.green.opacity(0.96)), lineWidth: 1.7)
+                }
+
+            case .histogram:
+                if let hr = s.histR, let hg = s.histG, let hb = s.histB, hr.count == 32 {
+                    // Compute combined luminance histogram behind smooth RGB curves (Blackmagic/Resolve style)
+                    let luma = (0..<32).map { i in (hr[i] * 3 + hg[i] * 6 + hb[i]) / 10 }
+                    let maxV = max(1, max((hr + hg + hb).max() ?? 1, luma.max() ?? 1))
+
+                    let lumaPts = (0..<32).map { i in
+                        CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
+                                y: h - (CGFloat(luma[i]) / CGFloat(maxV)) * (h - 4))
+                    }
+                    let lumaFill = smoothCurvePath(points: lumaPts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
+                    ctx.fill(lumaFill, with: .color(Color.white.opacity(0.22)))
+
+                    let channels: [([Int], Color)] = [
+                        (hr, Color(red: 1.0, green: 0.30, blue: 0.28)),
+                        (hg, Color(red: 0.28, green: 0.92, blue: 0.45)),
+                        (hb, Color(red: 0.32, green: 0.62, blue: 1.0)),
+                    ]
+                    for (bins, col) in channels {
+                        let pts = (0..<32).map { i in
+                            CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
+                                    y: h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 4))
+                        }
+                        let fill = smoothCurvePath(points: pts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
+                        let stroke = smoothCurvePath(points: pts, closeAtBottom: nil, leftX: leftPad, rightX: size.width)
+                        ctx.fill(fill, with: .color(col.opacity(0.18)))
+                        ctx.stroke(stroke, with: .color(col.opacity(0.95)), lineWidth: 1.35)
+                    }
+
+                    // Highlight clip & shadow crush warning ticks on left/right edges
+                    let m = ExposureClipMetrics.compute(from: s)
+                    if m.highlightClipPct > 0.5 {
+                        ctx.fill(Path(CGRect(x: size.width - 3, y: 0, width: 3, height: h)),
+                                 with: .color(Color.red.opacity(0.85)))
+                    }
+                    if m.shadowCrushPct > 2.0 {
+                        ctx.fill(Path(CGRect(x: leftPad, y: 0, width: 3, height: h)),
+                                 with: .color(Color.cyan.opacity(0.8)))
+                    }
                 }
 
             case .parade:
@@ -121,51 +206,19 @@ struct ScopeCanvasView: View {
                             sep.addLine(to: CGPoint(x: sx - 2, y: h))
                             ctx.stroke(sep, with: .color(.white.opacity(0.14)), lineWidth: 0.8)
                         }
-                        var fill = Path()
-                        var stroke = Path()
-                        fill.move(to: CGPoint(x: sx, y: h))
-                        for i in 0..<32 {
-                            let x = sx + (CGFloat(i) + 0.5) / 32.0 * segW
-                            let y = h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 3)
-                            fill.addLine(to: CGPoint(x: x, y: y))
-                            if i == 0 { stroke.move(to: CGPoint(x: x, y: y)) }
-                            else { stroke.addLine(to: CGPoint(x: x, y: y)) }
+                        let pts = (0..<32).map { i in
+                            CGPoint(x: sx + (CGFloat(i) + 0.5) / 32.0 * segW,
+                                    y: h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 4))
                         }
-                        fill.addLine(to: CGPoint(x: sx + segW, y: h))
-                        fill.closeSubpath()
-                        ctx.fill(fill, with: .color(col.opacity(0.32)))
-                        ctx.stroke(stroke, with: .color(col.opacity(0.95)), lineWidth: 1.2)
-                    }
-                }
-
-            case .histogram:
-                if let hr = s.histR, let hg = s.histG, let hb = s.histB, hr.count == 32 {
-                    let maxV = max(1, (hr + hg + hb).max() ?? 1)
-                    let channels: [([Int], Color)] = [
-                        (hr, Color(red: 1.0, green: 0.30, blue: 0.28)),
-                        (hg, Color(red: 0.28, green: 0.92, blue: 0.45)),
-                        (hb, Color(red: 0.32, green: 0.62, blue: 1.0)),
-                    ]
-                    for (bins, col) in channels {
-                        var fill = Path()
-                        var stroke = Path()
-                        fill.move(to: CGPoint(x: leftPad, y: h))
-                        for i in 0..<32 {
-                            let x = leftPad + (CGFloat(i) + 0.5) / 32.0 * w
-                            let y = h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 3)
-                            fill.addLine(to: CGPoint(x: x, y: y))
-                            if i == 0 { stroke.move(to: CGPoint(x: x, y: y)) }
-                            else { stroke.addLine(to: CGPoint(x: x, y: y)) }
-                        }
-                        fill.addLine(to: CGPoint(x: size.width, y: h))
-                        fill.closeSubpath()
-                        ctx.fill(fill, with: .color(col.opacity(0.24)))
-                        ctx.stroke(stroke, with: .color(col.opacity(0.92)), lineWidth: 1.25)
+                        let fill = smoothCurvePath(points: pts, closeAtBottom: h, leftX: sx, rightX: sx + segW)
+                        let stroke = smoothCurvePath(points: pts, closeAtBottom: nil, leftX: sx, rightX: sx + segW)
+                        ctx.fill(fill, with: .color(col.opacity(0.30)))
+                        ctx.stroke(stroke, with: .color(col.opacity(0.95)), lineWidth: 1.3)
                     }
                 }
             }
         }
-        .background(Color.black.opacity(0.55))
+        .background(Color.black.opacity(0.58))
         .clipShape(RoundedRectangle(cornerRadius: 5))
     }
 }
