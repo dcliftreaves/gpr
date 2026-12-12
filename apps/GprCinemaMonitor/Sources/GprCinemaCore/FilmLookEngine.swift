@@ -100,7 +100,7 @@ public enum CubeLutParser {
 }
 
 /// GPU-accelerated Film-Pack & 3D LUT preview engine (CoreImage / Metal).
-public final class FilmLookEngine {
+public final class FilmLookEngine: @unchecked Sendable {
     public static let builtInPacks: [FilmLook] = [
         FilmLook(
             id: "filmic",

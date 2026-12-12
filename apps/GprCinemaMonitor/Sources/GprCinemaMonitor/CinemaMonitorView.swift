@@ -5,11 +5,11 @@ import UniformTypeIdentifiers
 
 private enum ActiveDrawer: Equatable {
     case none
+    case cameras
     case shutter
     case iso
     case codec
     case filmPack
-    case connect
 }
 
 public struct CinemaMonitorView: View {
@@ -19,8 +19,9 @@ public struct CinemaMonitorView: View {
     @State private var showFiveZones: Bool = false
     @State private var showWaveform: Bool = true
     @State private var showTakesSheet: Bool = false
+    @State private var showSettingsSheet: Bool = false
     @State private var showCubeImporter: Bool = false
-    @State private var downloadMessage: String?
+    @State private var toastText: String?
 
     public init(cam: CameraConnection) {
         self.cam = cam
@@ -36,55 +37,68 @@ public struct CinemaMonitorView: View {
             // 1. Full-Bleed Live Cinema Viewfinder
             liveFeedLayer
 
-            // 2. 5-Zone Corner Focus / Tilt Overlay
+            // 2. Pro Red Recording Tally Border (visible from 6 feet away)
+            if isRec {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(Color.red, lineWidth: 3.5)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+
+            // 3. 5-Zone Corner Focus / Tilt Overlay
             if showFiveZones, let zones = cam.status?.focusZones, zones.count == 5 {
                 fiveZoneOverlay(zones: zones, balance: cam.status?.focusBalance ?? 0)
             }
 
-            // 3. Blackmagic-Style Edge HUD (hidden in clean-feed mode)
+            // 4. Blackmagic-Style Edge HUD
             if !showCleanFeed {
                 VStack(spacing: 0) {
                     topBlackmagicBar
-                        .padding(.horizontal, 14)
-                        .padding(.top, 10)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
 
                     if activeDrawer != .none {
                         drawerOverlay
                             .padding(.top, 8)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 12)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     Spacer()
 
                     bottomDock
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 10)
                 }
 
-                // Right-edge Blackmagic Transport Rail (REC + 1:1 + FILM + MEDIA)
+                // Right-edge Blackmagic Transport Rail
                 HStack {
                     Spacer()
                     rightTransportRail
-                        .padding(.trailing, 14)
+                        .padding(.trailing, 12)
                 }
             } else {
-                // Subtle clean-feed indicator
+                // Dedicated clean-feed restore button (no accidental single-tap traps)
                 VStack {
                     HStack {
                         Spacer()
-                        Text("CLEAN FEED · TAP TO SHOW HUD")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.45))
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(.black.opacity(0.35), in: Capsule())
-                            .padding(12)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) { showCleanFeed = false }
+                        } label: {
+                            Label("SHOW HUD", systemImage: "eye")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(.black.opacity(0.55), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(14)
                     }
                     Spacer()
                 }
             }
 
-            if let msg = downloadMessage ?? cam.lastError {
+            if let msg = toastText ?? cam.lastError {
                 VStack {
                     Spacer()
                     Text(msg)
@@ -92,17 +106,22 @@ public struct CinemaMonitorView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(.black.opacity(0.85), in: Capsule())
-                        .padding(.bottom, 96)
+                        .padding(.bottom, 86)
                 }
                 .allowsHitTesting(false)
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            if !cam.isConnected { cam.connect() }
+            if !cam.isConnected {
+                cam.scanAndAutoConnect()
+            }
         }
         .sheet(isPresented: $showTakesSheet) {
             takesSheet
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            settingsSheet
         }
         .fileImporter(
             isPresented: $showCubeImporter,
@@ -111,11 +130,46 @@ public struct CinemaMonitorView: View {
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
                 cam.importCubeLUT(from: url)
+                showToast("Loaded LUT: \(cam.selectedLook.name)")
             }
         }
+        // Hidden macOS Keyboard Shortcuts (Space REC, Z Zoom, L LUT Bypass, H Clean Feed, Esc)
+        .background(keyboardShortcutsLayer)
     }
 
-    // MARK: - Live Feed
+    @ViewBuilder
+    private var keyboardShortcutsLayer: some View {
+        #if os(macOS)
+        Group {
+            Button("") { cam.sendControl([("rec", isRec ? "0" : "1")]) }
+                .keyboardShortcut(.space, modifiers: [])
+            Button("") {
+                let next = (cam.status?.focusZoom ?? false) ? "0" : "1"
+                cam.sendControl([("zoom", next)])
+            }
+            .keyboardShortcut("z", modifiers: [])
+            Button("") {
+                cam.isLookBypassed.toggle()
+                showToast(cam.isLookBypassed ? "LUT BYPASSED (RAW/FILMIC)" : "LUT ACTIVE: \(cam.selectedLook.name)")
+            }
+            .keyboardShortcut("l", modifiers: [])
+            Button("") {
+                withAnimation(.easeOut(duration: 0.16)) { showCleanFeed.toggle() }
+            }
+            .keyboardShortcut("h", modifiers: [])
+            Button("") {
+                withAnimation(.easeOut(duration: 0.15)) { activeDrawer = .none }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        #else
+        EmptyView()
+        #endif
+    }
+
+    // MARK: - Live Feed & Calm Camera Radar Empty State
 
     private var liveFeedLayer: some View {
         GeometryReader { geo in
@@ -126,28 +180,7 @@ public struct CinemaMonitorView: View {
                         .scaledToFit()
                         .frame(width: geo.size.width, height: geo.size.height)
                 } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "video.slash")
-                            .font(.system(size: 40, weight: .light))
-                            .foregroundStyle(.white.opacity(0.35))
-                        Text(cam.isConnected ? "WAITING FOR CAMERA STREAM..." : "TAP CONNECT TO LINK PI HQ / CINEPI")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.55))
-                        Button("CONNECT  \(cam.endpointText)") {
-                            cam.connect()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                    }
-                }
-
-                // Subtle 2.39:1 / 16:9 cinema frame guides when connected
-                if cam.isConnected && !showCleanFeed {
-                    Rectangle()
-                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 18)
-                        .allowsHitTesting(false)
+                    cameraRadarEmptyState
                 }
 
                 if cam.status?.focusZoom == true {
@@ -172,93 +205,167 @@ public struct CinemaMonitorView: View {
                 cam.sendControl([("zoom", next)])
             }
             .onTapGesture(count: 1) {
+                // Single tap ONLY dismisses drawers — never accidentally hides the HUD mid-take!
                 if activeDrawer != .none {
-                    withAnimation(.easeOut(duration: 0.16)) { activeDrawer = .none }
-                } else {
-                    withAnimation(.easeOut(duration: 0.16)) { showCleanFeed.toggle() }
+                    withAnimation(.easeOut(duration: 0.15)) { activeDrawer = .none }
                 }
             }
         }
         .ignoresSafeArea()
     }
 
-    // MARK: - Top Blackmagic Telemetry Bar
+    private var cameraRadarEmptyState: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1.5)
+                    .frame(width: 84, height: 84)
+                Image(systemName: cam.isScanning ? "dot.radiowaves.left.and.right" : "video")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(.orange)
+            }
+
+            VStack(spacing: 5) {
+                Text(cam.isScanning ? "Searching for Cinema Camera…" : "No Camera Connected")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                Text("Plug in via USB-C or join your camera's local network.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+
+            if !cam.discoveredCameras.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(cam.discoveredCameras) { found in
+                        Button {
+                            cam.connect(to: found)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: found.transport == .usb ? "cable.connector" : "wifi")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(found.displayName)
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(.white)
+                                    Text("\(found.transport.rawValue) · \(found.modelHint)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                                Spacer()
+                                Text("CONNECT")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(Color.orange, in: Capsule())
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .frame(maxWidth: 340)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    cam.scanAndAutoConnect()
+                } label: {
+                    Label(cam.isScanning ? "Scanning…" : "Scan Again", systemImage: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(cam.isScanning)
+
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Text("Manual IP…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(24)
+    }
+
+    // MARK: - Top Blackmagic Telemetry Bar (Horizontally Scrollable on Compact iPhone)
 
     private var topBlackmagicBar: some View {
         HStack(spacing: 8) {
-            // Connection LED + Endpoint
-            telemetryPill(
-                label: cam.isConnected ? "LINK" : "OFFLINE",
-                value: cam.status?.width != nil ? "\(cam.status!.width)×\(cam.status!.height)" : "CONNECT",
-                accent: cam.isConnected ? .green : .red,
-                active: activeDrawer == .connect
-            ) {
-                toggleDrawer(.connect)
-            }
-
-            telemetryPill(label: "FPS", value: "\(fps)", accent: .white, active: false) {}
-
-            telemetryPill(
-                label: "SHUTTER",
-                value: cam.status?.shutterFractionLabel ?? "180°",
-                accent: .white,
-                active: activeDrawer == .shutter
-            ) {
-                toggleDrawer(.shutter)
-            }
-
-            telemetryPill(
-                label: "ISO",
-                value: "\(cam.status?.isoEstimate ?? 100)",
-                accent: .white,
-                active: activeDrawer == .iso
-            ) {
-                toggleDrawer(.iso)
-            }
-
-            telemetryPill(
-                label: "WB",
-                value: "\(cam.status?.colourTemperatureK ?? 5600)K",
-                accent: cam.status?.awbLocked == true ? .cyan : .white,
-                active: false
-            ) {
-                let next = (cam.status?.awbLocked ?? false) ? "0" : "1"
-                cam.sendControl([("awb_lock", next)])
-            }
-
-            telemetryPill(
-                label: "CODEC",
-                value: cam.status?.codec ?? "AN02",
-                accent: .orange,
-                active: activeDrawer == .codec
-            ) {
-                toggleDrawer(.codec)
-            }
-
-            telemetryPill(
-                label: "FILM",
-                value: cam.selectedLook.badge,
-                accent: Color(hex: cam.selectedLook.accentHex),
-                active: activeDrawer == .filmPack
-            ) {
-                toggleDrawer(.filmPack)
-            }
-
-            Spacer()
-
-            // Blackmagic Timecode / Storage Counter
-            HStack(spacing: 12) {
-                if isRec {
-                    HStack(spacing: 5) {
-                        Circle().fill(.red).frame(width: 8, height: 8)
-                        Text(formatTimecode(frames: cam.status?.recordedFrames ?? 0, fps: fps))
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.red)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    telemetryPill(
+                        label: cam.isConnected ? (cam.activeCamera?.transport.rawValue.uppercased() ?? "CAM") : "SEARCH",
+                        value: cam.isConnected ? (cam.activeCamera?.displayName ?? "PI HQ") : (cam.isScanning ? "SCAN…" : "OFFLINE"),
+                        accent: cam.isConnected ? .green : .orange,
+                        active: activeDrawer == .cameras
+                    ) {
+                        toggleDrawer(.cameras)
                     }
-                } else {
-                    Text(formatTimecode(frames: 0, fps: fps))
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
+
+                    telemetryStatus(label: "FPS", value: "\(fps)")
+
+                    telemetryPill(
+                        label: "SHUTTER",
+                        value: cam.status?.shutterFractionLabel ?? "180°",
+                        accent: .white,
+                        active: activeDrawer == .shutter
+                    ) {
+                        toggleDrawer(.shutter)
+                    }
+
+                    telemetryPill(
+                        label: "ISO",
+                        value: "\(cam.status?.isoEstimate ?? 100)",
+                        accent: .white,
+                        active: activeDrawer == .iso
+                    ) {
+                        toggleDrawer(.iso)
+                    }
+
+                    telemetryPill(
+                        label: cam.status?.awbLocked == true ? "WB LOCK" : "WB AUTO",
+                        value: "\(cam.status?.colourTemperatureK ?? 5600)K",
+                        accent: cam.status?.awbLocked == true ? .cyan : .white,
+                        active: false
+                    ) {
+                        let next = (cam.status?.awbLocked ?? false) ? "0" : "1"
+                        cam.sendControl([("awb_lock", next)])
+                        showToast(next == "1" ? "White Balance Locked" : "Auto White Balance")
+                    }
+
+                    telemetryPill(
+                        label: "CODEC",
+                        value: cam.status?.codec ?? "AN02",
+                        accent: .orange,
+                        active: activeDrawer == .codec
+                    ) {
+                        toggleDrawer(.codec)
+                    }
+
+                    telemetryPill(
+                        label: cam.isLookBypassed ? "LUT OFF" : "FILM",
+                        value: cam.isLookBypassed ? "RAW" : cam.selectedLook.badge,
+                        accent: cam.isLookBypassed ? .white.opacity(0.6) : Color(hex: cam.selectedLook.accentHex),
+                        active: activeDrawer == .filmPack
+                    ) {
+                        toggleDrawer(.filmPack)
+                    }
+                }
+            }
+
+            // Timecode + SSD + Settings Gear
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    if isRec {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                    }
+                    Text(formatTimecode(frames: isRec ? (cam.status?.recordedFrames ?? 0) : 0, fps: fps))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isRec ? .red : .white.opacity(0.85))
                 }
 
                 VStack(alignment: .trailing, spacing: 1) {
@@ -266,14 +373,38 @@ public struct CinemaMonitorView: View {
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.55))
                     Text(String(format: "%.0fm", cam.status?.estMinutesRemaining ?? 0))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white)
                 }
+
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
+            .padding(.horizontal, 10).padding(.vertical, 5)
             .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.14), lineWidth: 1))
         }
+    }
+
+    private func telemetryStatus(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.5))
+            Text(value)
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.9))
+        }
+        .padding(.horizontal, 9).padding(.vertical, 5)
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.10), lineWidth: 1))
     }
 
     private func telemetryPill(label: String, value: String, accent: Color, active: Bool, action: @escaping () -> Void) -> some View {
@@ -281,12 +412,14 @@ public struct CinemaMonitorView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(label)
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(active ? .black.opacity(0.75) : .white.opacity(0.55))
                 Text(value)
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
                     .foregroundStyle(active ? .black : accent)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 10).padding(.vertical, 5)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(minHeight: 38)
             .background(active ? Color.orange : Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(active ? Color.orange : .white.opacity(0.14), lineWidth: 1))
         }
@@ -298,6 +431,51 @@ public struct CinemaMonitorView: View {
     @ViewBuilder
     private var drawerOverlay: some View {
         switch activeDrawer {
+        case .cameras:
+            drawerShell(title: "DISCOVERED CAMERAS (AUTO-DISCOVERY VIA USB-C & BONJOUR)") {
+                HStack(spacing: 10) {
+                    if cam.discoveredCameras.isEmpty {
+                        Text(cam.isScanning ? "Scanning for cameras…" : "No cameras found yet.")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.65))
+                    } else {
+                        ForEach(cam.discoveredCameras) { found in
+                            let isCur = cam.activeCamera?.id == found.id && cam.isConnected
+                            Button {
+                                cam.connect(to: found)
+                                activeDrawer = .none
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: found.transport == .usb ? "cable.connector" : "wifi")
+                                        .foregroundStyle(isCur ? .black : .orange)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(found.displayName)
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(isCur ? .black : .white)
+                                        Text(found.transport.rawValue)
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundStyle(isCur ? .black.opacity(0.7) : .white.opacity(0.6))
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(isCur ? Color.green : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Spacer()
+
+                    pillChoice(cam.isScanning ? "SCANNING…" : "RESCAN") {
+                        cam.scanAndAutoConnect()
+                    }
+                    pillChoice("MANUAL IP…") {
+                        activeDrawer = .none
+                        showSettingsSheet = true
+                    }
+                }
+            }
+
         case .shutter:
             drawerShell(title: "SHUTTER ANGLE (\(fps) FPS)") {
                 HStack(spacing: 8) {
@@ -336,83 +514,73 @@ public struct CinemaMonitorView: View {
             }
 
         case .filmPack:
-            drawerShell(title: "FILM SIMULATION PACKS & 3D .CUBE LUT (LIVE GPU PREVIEW · RAW RECORDING UNTOUCHED)") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(cam.filmPacks) { pack in
-                            let isSel = pack.id == cam.selectedLook.id
-                            let accent = Color(hex: pack.accentHex)
-                            Button {
-                                cam.selectedLook = pack
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(pack.badge)
-                                            .font(.system(size: 11, weight: .black, design: .monospaced))
-                                            .foregroundStyle(isSel ? .black : accent)
-                                            .padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(isSel ? accent : accent.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
-                                        Spacer()
-                                        if isSel {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(accent)
+            drawerShell(title: "FILM SIMULATION PACKS & 3D .CUBE LUT (GPU PREVIEW · RAW RECORDING UNTOUCHED)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        pillChoice(cam.isLookBypassed ? "A/B: BYPASSED (TAP TO ENABLE)" : "A/B: LUT ACTIVE (TAP TO BYPASS)",
+                                   selected: cam.isLookBypassed) {
+                            cam.isLookBypassed.toggle()
+                        }
+                        Spacer()
+                        Text("Shortcut: L")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(cam.filmPacks) { pack in
+                                let isSel = pack.id == cam.selectedLook.id && !cam.isLookBypassed
+                                let accent = Color(hex: pack.accentHex)
+                                Button {
+                                    cam.isLookBypassed = false
+                                    cam.selectedLook = pack
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(pack.badge)
+                                                .font(.system(size: 11, weight: .black, design: .monospaced))
+                                                .foregroundStyle(isSel ? .black : accent)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(isSel ? accent : accent.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
+                                            Spacer()
+                                            if isSel {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(accent)
+                                            }
                                         }
+                                        Text(pack.name)
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(.white)
+                                        Text(pack.subtitle)
+                                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.6))
                                     }
-                                    Text(pack.name)
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.white)
-                                    Text(pack.subtitle)
-                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(.white.opacity(0.6))
+                                    .frame(width: 124, alignment: .leading)
+                                    .padding(9)
+                                    .background(isSel ? accent.opacity(0.22) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isSel ? accent : .white.opacity(0.14), lineWidth: isSel ? 1.5 : 1))
                                 }
-                                .frame(width: 124, alignment: .leading)
-                                .padding(9)
-                                .background(isSel ? accent.opacity(0.22) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isSel ? accent : .white.opacity(0.14), lineWidth: isSel ? 1.5 : 1))
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                showCubeImporter = true
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "plus.circle")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.cyan)
+                                    Text("IMPORT .CUBE")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.cyan)
+                                }
+                                .frame(width: 106, height: 64)
+                                .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.cyan.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                             }
                             .buttonStyle(.plain)
-                        }
-
-                        // Import custom .cube 3D LUT
-                        Button {
-                            showCubeImporter = true
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: "plus.circle")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(.cyan)
-                                Text("IMPORT .CUBE")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.cyan)
-                            }
-                            .frame(width: 106, height: 64)
-                            .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.cyan.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-        case .connect:
-            drawerShell(title: "CAMERA CONNECTION (WI-FI / ETHERNET / USB-C)") {
-                HStack(spacing: 8) {
-                    TextField("192.168.16.67:8080", text: $cam.endpointText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(maxWidth: 220)
-                    Button(cam.isConnected ? "RECONNECT" : "CONNECT") {
-                        cam.connect()
-                        activeDrawer = .none
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    ForEach(cam.discoveredHosts, id: \.self) { host in
-                        pillChoice(host) {
-                            cam.endpointText = host
-                            cam.connect()
-                            activeDrawer = .none
                         }
                     }
                 }
@@ -441,16 +609,16 @@ public struct CinemaMonitorView: View {
             content()
         }
         .padding(12)
-        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+        .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.16), lineWidth: 1))
     }
 
     private func pillChoice(_ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(selected ? .black : .white)
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(selected ? Color.orange : Color.white.opacity(0.10), in: Capsule())
         }
         .buttonStyle(.plain)
@@ -459,24 +627,23 @@ public struct CinemaMonitorView: View {
     // MARK: - Right Blackmagic Transport Rail
 
     private var rightTransportRail: some View {
-        VStack(spacing: 16) {
-            // Iconic Blackmagic Circular Red Record Button
+        VStack(spacing: 12) {
             Button {
                 cam.sendControl([("rec", isRec ? "0" : "1")])
             } label: {
                 ZStack {
                     Circle()
                         .strokeBorder(.white.opacity(0.85), lineWidth: 3)
-                        .frame(width: 64, height: 64)
+                        .frame(width: 60, height: 60)
                     if isRec {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(Color.red)
-                            .frame(width: 26, height: 26)
-                            .shadow(color: .red.opacity(0.7), radius: 8)
+                            .frame(width: 24, height: 24)
+                            .shadow(color: .red.opacity(0.75), radius: 8)
                     } else {
                         Circle()
                             .fill(Color.red)
-                            .frame(width: 48, height: 48)
+                            .frame(width: 44, height: 44)
                     }
                 }
             }
@@ -493,8 +660,8 @@ public struct CinemaMonitorView: View {
 
             railIconButton(
                 icon: "camera.filters",
-                label: cam.selectedLook.badge,
-                active: activeDrawer == .filmPack || cam.selectedLook.cubeData != nil
+                label: cam.isLookBypassed ? "OFF" : cam.selectedLook.badge,
+                active: activeDrawer == .filmPack || (!cam.isLookBypassed && cam.selectedLook.cubeData != nil)
             ) {
                 toggleDrawer(.filmPack)
             }
@@ -507,24 +674,32 @@ public struct CinemaMonitorView: View {
                 Task { await cam.refreshTakes() }
                 showTakesSheet = true
             }
+
+            railIconButton(
+                icon: "eye.slash",
+                label: "HUD",
+                active: false
+            ) {
+                withAnimation(.easeOut(duration: 0.16)) { showCleanFeed = true }
+            }
         }
-        .padding(.vertical, 12).padding(.horizontal, 8)
-        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.12), lineWidth: 1))
+        .padding(.vertical, 10).padding(.horizontal, 7)
+        .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12), lineWidth: 1))
     }
 
     private func railIconButton(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 2) {
                 Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(active ? .orange : .white)
                 Text(label)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundStyle(active ? .orange : .white.opacity(0.8))
             }
-            .frame(width: 46, height: 44)
-            .background(active ? Color.orange.opacity(0.18) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            .frame(width: 44, height: 40)
+            .background(active ? Color.orange.opacity(0.18) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
     }
@@ -533,7 +708,6 @@ public struct CinemaMonitorView: View {
 
     private var bottomDock: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            // Compact floating Waveform / Histogram scope (tap to switch)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(showWaveform ? "WAVEFORM" : "RGB HIST")
@@ -544,48 +718,43 @@ public struct CinemaMonitorView: View {
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundStyle(.green)
                 }
-                if let s = cam.status {
-                    ScopeCanvasView(status: s, showWaveform: $showWaveform)
-                        .frame(width: 175, height: 56)
-                } else {
-                    Color.white.opacity(0.05)
-                        .frame(width: 175, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
+                ScopeCanvasView(status: cam.status, showWaveform: showWaveform)
+                    .frame(width: 175, height: 54)
             }
-            .padding(8)
+            .padding(7)
             .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.14), lineWidth: 1))
             .onTapGesture { showWaveform.toggle() }
 
-            // Monitoring Assist Pills
-            HStack(spacing: 6) {
-                assistPill("PEAK", active: cam.status?.peaking == true) {
-                    cam.sendControl([("peaking", (cam.status?.peaking ?? false) ? "0" : "1")])
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    assistPill("PEAK", active: cam.status?.peaking == true) {
+                        cam.sendControl([("peaking", (cam.status?.peaking ?? false) ? "0" : "1")])
+                    }
+                    assistPill("FALSE", active: cam.status?.falseColor == true) {
+                        cam.sendControl([("false_color", (cam.status?.falseColor ?? false) ? "0" : "1")])
+                    }
+                    assistPill("ZEBRA", active: cam.status?.zebras == true) {
+                        cam.sendControl([("zebras", (cam.status?.zebras ?? false) ? "0" : "1")])
+                    }
+                    assistPill("5-ZONE", active: showFiveZones) {
+                        showFiveZones.toggle()
+                    }
+                    assistPill("ETTR", active: cam.status?.ettr == true) {
+                        cam.sendControl([("ettr", (cam.status?.ettr ?? false) ? "0" : "1")])
+                    }
+                    let curView = (cam.status?.viewMode ?? "filmic").lowercased()
+                    assistPill(curView.uppercased(), active: curView != "rec709") {
+                        let next = (curView == "filmic") ? "logc" : (curView == "logc" ? "rec709" : "filmic")
+                        cam.sendControl([("view", next)])
+                    }
                 }
-                assistPill("FALSE", active: cam.status?.falseColor == true) {
-                    cam.sendControl([("false_color", (cam.status?.falseColor ?? false) ? "0" : "1")])
-                }
-                assistPill("ZEBRA", active: cam.status?.zebras == true) {
-                    cam.sendControl([("zebras", (cam.status?.zebras ?? false) ? "0" : "1")])
-                }
-                assistPill("5-ZONE", active: showFiveZones) {
-                    showFiveZones.toggle()
-                }
-                assistPill("ETTR", active: cam.status?.ettr == true) {
-                    cam.sendControl([("ettr", (cam.status?.ettr ?? false) ? "0" : "1")])
-                }
-                let curView = (cam.status?.viewMode ?? "filmic").lowercased()
-                assistPill(curView.uppercased(), active: curView != "rec709") {
-                    let next = (curView == "filmic") ? "logc" : (curView == "logc" ? "rec709" : "filmic")
-                    cam.sendControl([("view", next)])
-                }
+                .padding(5)
             }
-            .padding(6)
             .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-            Spacer()
+            Spacer(minLength: 68)
         }
     }
 
@@ -594,13 +763,14 @@ public struct CinemaMonitorView: View {
             Text(title)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(active ? .black : .white.opacity(0.85))
-                .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(active ? Color.orange : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(minHeight: 34)
+                .background(active ? Color.orange : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 5-Zone Overlay & Takes Sheet
+    // MARK: - 5-Zone Overlay, Settings (Buried Manual IP), & Takes Sheet
 
     private func fiveZoneOverlay(zones: [Double], balance: Double) -> some View {
         let maxZ = max(0.01, zones.max() ?? 1.0)
@@ -633,6 +803,59 @@ public struct CinemaMonitorView: View {
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(color.opacity(0.7), lineWidth: 1))
     }
 
+    private var settingsSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("CAMERA SETTINGS & MANUAL CONNECTION")
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                Spacer()
+                Button("DONE") { showSettingsSheet = false }
+            }
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("AUTOMATIC DISCOVERY")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("Cameras connected over USB-C, Ethernet, or local Wi-Fi (Bonjour / .local) are detected and connected automatically.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Button {
+                    cam.scanAndAutoConnect()
+                    showSettingsSheet = false
+                } label: {
+                    Label("Scan & Auto-Connect Now", systemImage: "dot.radiowaves.left.and.right")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("ADVANCED: MANUAL HOST / IP ADDRESS")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("e.g. gpr-pi.local:8080 or 192.168.1.50:8080", text: $cam.manualEndpointText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                    Button("Connect") {
+                        cam.connectManual(endpoint: cam.manualEndpointText)
+                        showSettingsSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(cam.manualEndpointText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+
+            Spacer()
+        }
+        .padding(18)
+        .frame(minWidth: 380, minHeight: 260)
+    }
+
     private var takesSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -656,14 +879,14 @@ public struct CinemaMonitorView: View {
                         }
                         Spacer()
                         Button("Download") {
-                            downloadMessage = "Downloading \(take.name)..."
+                            showToast("Downloading \(take.name)…")
                             Task {
                                 do {
                                     let dest = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
                                     let saved = try await cam.downloadTake(take, to: dest)
-                                    downloadMessage = "Saved: \(saved.lastPathComponent)"
+                                    showToast("Saved: \(saved.lastPathComponent)")
                                 } catch {
-                                    downloadMessage = "Failed: \(error.localizedDescription)"
+                                    showToast("Failed: \(error.localizedDescription)")
                                 }
                             }
                         }
@@ -674,12 +897,20 @@ public struct CinemaMonitorView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 420, minHeight: 340)
+        .frame(minWidth: 360, minHeight: 300)
     }
 
     private func toggleDrawer(_ d: ActiveDrawer) {
         withAnimation(.easeOut(duration: 0.16)) {
             activeDrawer = (activeDrawer == d) ? .none : d
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastText = text
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if toastText == text { toastText = nil }
         }
     }
 
