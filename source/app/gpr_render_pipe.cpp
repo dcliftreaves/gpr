@@ -53,6 +53,29 @@ struct FrameCal {
     float m[9] = {1.0f, 0.0f, 0.0f,
                   0.0f, 1.0f, 0.0f,
                   0.0f, 0.0f, 1.0f};
+    /* DNG 1.4 NoiseProfile (tag 51041) on normalized [0..1] linear domain: Var(L) = noise_s * L + noise_o */
+    float noise_s = 3.0e-4f;
+    float noise_o = 1.0e-6f;
+};
+
+struct WarpPlane {
+    double kr[4] = {1.0, 0.0, 0.0, 0.0};
+    double kt[2] = {0.0, 0.0};
+    bool is_identity() const {
+        return std::fabs(kr[0] - 1.0) <= 1e-6 &&
+               std::fabs(kr[1]) <= 1e-7 && std::fabs(kr[2]) <= 1e-7 && std::fabs(kr[3]) <= 1e-7 &&
+               std::fabs(kt[0]) <= 1e-7 && std::fabs(kt[1]) <= 1e-7;
+    }
+};
+
+struct WarpSpec {
+    bool active = false;
+    double cx = 0.5;
+    double cy = 0.5;
+    WarpPlane plane[3];
+    bool is_nontrivial() const {
+        return active && (!plane[0].is_identity() || !plane[1].is_identity() || !plane[2].is_identity());
+    }
 };
 
 struct GainMapGrid {
@@ -111,7 +134,7 @@ struct GainMapSampler {
 };
 
 static bool parse_spec_file(const char *path, LookSpec *look, std::vector<FrameCal> *frames,
-                            GainMapSampler *shading) {
+                            GainMapSampler *shading, WarpSpec *warp) {
     FILE *f = std::fopen(path, "rb");
     if (!f) return false;
     std::vector<char> line_buf(65536);
@@ -130,13 +153,39 @@ static bool parse_spec_file(const char *path, LookSpec *look, std::vector<FrameC
             }
         } else if (std::strncmp(line, "FRAME ", 6) == 0) {
             FrameCal fc{};
-            if (std::sscanf(line + 6, "%f %f %f %f %f %f %f %f %f %f %f %f %f %f",
-                            &fc.black, &fc.white,
-                            &fc.wb[0], &fc.wb[1], &fc.wb[2],
-                            &fc.m[0], &fc.m[1], &fc.m[2],
-                            &fc.m[3], &fc.m[4], &fc.m[5],
-                            &fc.m[6], &fc.m[7], &fc.m[8]) == 14) {
+            int n_read = std::sscanf(line + 6, "%f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f",
+                                     &fc.black, &fc.white,
+                                     &fc.wb[0], &fc.wb[1], &fc.wb[2],
+                                     &fc.m[0], &fc.m[1], &fc.m[2],
+                                     &fc.m[3], &fc.m[4], &fc.m[5],
+                                     &fc.m[6], &fc.m[7], &fc.m[8],
+                                     &fc.noise_s, &fc.noise_o);
+            if (n_read >= 14) {
+                if (n_read < 16) {
+                    fc.noise_s = 3.0e-4f;
+                    fc.noise_o = 1.0e-6f;
+                }
                 frames->push_back(fc);
+            }
+        } else if (warp && std::strncmp(line, "WARP ", 5) == 0) {
+            int pl = -1;
+            double cx = 0.5, cy = 0.5, kr0 = 1.0, kr1 = 0.0, kr2 = 0.0, kr3 = 0.0, kt0 = 0.0, kt1 = 0.0;
+            int nw = std::sscanf(line + 5, "%d %lf %lf %lf %lf %lf %lf %lf %lf",
+                                 &pl, &cx, &cy, &kr0, &kr1, &kr2, &kr3, &kt0, &kt1);
+            if (nw >= 7 && pl >= -1 && pl <= 2) {
+                warp->active = true;
+                warp->cx = cx;
+                warp->cy = cy;
+                for (int c = 0; c < 3; ++c) {
+                    if (pl == -1 || pl == c) {
+                        warp->plane[c].kr[0] = kr0;
+                        warp->plane[c].kr[1] = kr1;
+                        warp->plane[c].kr[2] = kr2;
+                        warp->plane[c].kr[3] = kr3;
+                        warp->plane[c].kt[0] = (nw >= 9) ? kt0 : 0.0;
+                        warp->plane[c].kt[1] = (nw >= 9) ? kt1 : 0.0;
+                    }
+                }
             }
         } else if (shading && std::strncmp(line, "GAINMAP ", 8) == 0) {
             const char *p = line + 8;
@@ -421,11 +470,11 @@ static inline void grade_pixel_to_rgb48(float R, float G, float B,
     dst3[2] = (uint16_t)(ob_v * 65535.0f + 0.5f);
 }
 
-/* Stage 2B: Color-difference (R-G, B-G) reconstruction on Hamilton-Adams Green + Look grading. */
+/* Stage 2B: Color-difference (R-G, B-G) reconstruction on Hamilton-Adams Green + Look grading (or linear RGB). */
 static void render_ha_rows(const float *L, const float *G_plane, uint32_t width, uint32_t height,
                            uint32_t y0, uint32_t y1, int ry, int rx, int by, int bx,
                            const float mw[9], const LookSpec &look, const RenderTables &tbl,
-                           uint64_t frame_idx, uint16_t *out_rgb48) {
+                           uint64_t frame_idx, uint16_t *out_rgb48, float *out_lin_rgb = nullptr) {
     const bool has_sat = (std::fabs(look.saturation - 1.0f) > 1e-6f);
     const bool has_grain = (look.grain_sigma > 0.0f);
     const uint64_t g_base = (look.grain_seed + frame_idx) * 0x9e3779b97f4a7c15ULL;
@@ -442,7 +491,8 @@ static void render_ha_rows(const float *L, const float *G_plane, uint32_t width,
         const float *Lpb = L + (size_t)y_pb * width, *Gpb = G_plane + (size_t)y_pb * width;
         const float *Lnb = L + (size_t)y_nb * width, *Gnb = G_plane + (size_t)y_nb * width;
 
-        uint16_t *dst = out_rgb48 + (size_t)y * width * 3;
+        uint16_t *dst = out_rgb48 ? (out_rgb48 + (size_t)y * width * 3) : nullptr;
+        float *ldst = out_lin_rgb ? (out_lin_rgb + (size_t)y * width * 3) : nullptr;
         const int ypar = (int)(y & 1U);
 
         for (uint32_t x = 0; x < width; ++x) {
@@ -472,7 +522,13 @@ static void render_ha_rows(const float *L, const float *G_plane, uint32_t width,
                 B = std::max(0.0f, g_here + 0.5f * ((L0[x_pb] - G0[x_pb]) + (L0[x_nb] - G0[x_nb])));
             }
 
-            grade_pixel_to_rgb48(R, g_here, B, mw, look, tbl, has_sat, has_grain, g_base, y, x, dst + x * 3);
+            if (ldst) {
+                ldst[x * 3 + 0] = R;
+                ldst[x * 3 + 1] = g_here;
+                ldst[x * 3 + 2] = B;
+            } else {
+                grade_pixel_to_rgb48(R, g_here, B, mw, look, tbl, has_sat, has_grain, g_base, y, x, dst + x * 3);
+            }
         }
     }
 }
@@ -481,7 +537,7 @@ static void render_ha_rows(const float *L, const float *G_plane, uint32_t width,
 static void render_bilinear_rows(const float *L, uint32_t width, uint32_t height,
                                  uint32_t y0, uint32_t y1, int ry, int rx, int by, int bx,
                                  const float mw[9], const LookSpec &look, const RenderTables &tbl,
-                                 uint64_t frame_idx, uint16_t *out_rgb48) {
+                                 uint64_t frame_idx, uint16_t *out_rgb48, float *out_lin_rgb = nullptr) {
     const bool has_sat = (std::fabs(look.saturation - 1.0f) > 1e-6f);
     const bool has_grain = (look.grain_sigma > 0.0f);
     const uint64_t g_base = (look.grain_seed + frame_idx) * 0x9e3779b97f4a7c15ULL;
@@ -502,7 +558,8 @@ static void render_bilinear_rows(const float *L, uint32_t width, uint32_t height
         const float *rpb = L + (size_t)y_pb * width;
         const float *rnb = L + (size_t)y_nb * width;
 
-        uint16_t *dst = out_rgb48 + (size_t)y * width * 3;
+        uint16_t *dst = out_rgb48 ? (out_rgb48 + (size_t)y * width * 3) : nullptr;
+        float *ldst = out_lin_rgb ? (out_lin_rgb + (size_t)y * width * 3) : nullptr;
         const int ypar = (int)(y & 1U);
 
         for (uint32_t x = 0; x < width; ++x) {
@@ -532,7 +589,75 @@ static void render_bilinear_rows(const float *L, uint32_t width, uint32_t height
                 G = r0[x];
                 B = 0.5f * (r0[x_pb] + r0[x_nb]);
             }
-            grade_pixel_to_rgb48(R, G, B, mw, look, tbl, has_sat, has_grain, g_base, y, x, dst + x * 3);
+            if (ldst) {
+                ldst[x * 3 + 0] = R;
+                ldst[x * 3 + 1] = G;
+                ldst[x * 3 + 2] = B;
+            } else {
+                grade_pixel_to_rgb48(R, G, B, mw, look, tbl, has_sat, has_grain, g_base, y, x, dst + x * 3);
+            }
+        }
+    }
+}
+
+/* Stage 2C: DNG 1.4 OpcodeList3 WarpRectilinear sub-pixel radial distortion & lateral CA correction + grading. */
+static void warp_and_grade_rows(const float *rgb_lin, uint32_t W, uint32_t H,
+                                uint32_t y0, uint32_t y1, const WarpSpec &warp,
+                                const float mw[9], const LookSpec &look, const RenderTables &tbl,
+                                uint64_t frame_idx, uint16_t *out_rgb48) {
+    const bool has_sat = (std::fabs(look.saturation - 1.0f) > 1e-6f);
+    const bool has_grain = (look.grain_sigma > 0.0f);
+    const uint64_t g_base = (look.grain_seed + frame_idx) * 0x9e3779b97f4a7c15ULL;
+
+    const float max_x = (float)(W > 1U ? (W - 1U) : 1U);
+    const float max_y = (float)(H > 1U ? (H - 1U) : 1U);
+    const float cx_px = (float)(warp.cx * (double)max_x);
+    const float cy_px = (float)(warp.cy * (double)max_y);
+    const float mx = std::max(cx_px, max_x - cx_px);
+    const float my = std::max(cy_px, max_y - cy_px);
+    const float m = std::sqrt(std::max(1.0f, mx * mx + my * my));
+    const float inv_m = 1.0f / m;
+    const bool id_c[3] = {
+        warp.plane[0].is_identity(),
+        warp.plane[1].is_identity(),
+        warp.plane[2].is_identity()
+    };
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        uint16_t *dst = out_rgb48 + (size_t)y * W * 3;
+        const float dy_px = (float)y - cy_px;
+        const float dy = dy_px * inv_m;
+        for (uint32_t x = 0; x < W; ++x) {
+            const float dx_px = (float)x - cx_px;
+            const float dx = dx_px * inv_m;
+            const float r2 = dx * dx + dy * dy;
+            float ch[3];
+            const size_t here = ((size_t)y * W + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                if (id_c[c]) {
+                    ch[c] = rgb_lin[here + (size_t)c];
+                    continue;
+                }
+                const WarpPlane &wp = warp.plane[c];
+                const float f = (float)(wp.kr[0] + (double)r2 * (wp.kr[1] + (double)r2 * (wp.kr[2] + (double)r2 * wp.kr[3])));
+                const float tx = (float)wp.kt[0] * (2.0f * dx * dy) + (float)wp.kt[1] * (r2 + 2.0f * dx * dx);
+                const float ty = (float)wp.kt[1] * (2.0f * dx * dy) + (float)wp.kt[0] * (r2 + 2.0f * dy * dy);
+                const float xs = clampf(cx_px + (f * dx + tx) * m, 0.0f, max_x);
+                const float ys = clampf(cy_px + (f * dy + ty) * m, 0.0f, max_y);
+                uint32_t ix0 = (uint32_t)xs, iy0 = (uint32_t)ys;
+                uint32_t ix1 = std::min(ix0 + 1U, W - 1U);
+                uint32_t iy1 = std::min(iy0 + 1U, H - 1U);
+                float fx = xs - (float)ix0;
+                float fy = ys - (float)iy0;
+                float v00 = rgb_lin[((size_t)iy0 * W + ix0) * 3 + (size_t)c];
+                float v01 = rgb_lin[((size_t)iy0 * W + ix1) * 3 + (size_t)c];
+                float v10 = rgb_lin[((size_t)iy1 * W + ix0) * 3 + (size_t)c];
+                float v11 = rgb_lin[((size_t)iy1 * W + ix1) * 3 + (size_t)c];
+                float top = v00 + fx * (v01 - v00);
+                float bot = v10 + fx * (v11 - v10);
+                ch[c] = top + fy * (bot - top);
+            }
+            grade_pixel_to_rgb48(ch[0], ch[1], ch[2], mw, look, tbl, has_sat, has_grain, g_base, y, x, dst + x * 3);
         }
     }
 }
@@ -556,6 +681,173 @@ static void parallel_for_rows(uint32_t H, uint32_t eff_threads, RowFn fn) {
     for (auto &th : workers) th.join();
 }
 
+/* Stage 1.5: Physics-Guided Multi-Frame Same-CFA Bayer Temporal Wiener Denoiser (using DNG NoiseProfile 51041). */
+struct TemporalSlot {
+    uint64_t index = 0;
+    bool valid = false;
+    FrameCal fc{};
+    std::vector<float> L;
+};
+
+struct MotionVec {
+    int8_t dy = 0;
+    int8_t dx = 0;
+};
+
+static void estimate_even_block_motion(const float *L_ref, const float *L_nbr,
+                                       uint32_t W, uint32_t H, uint32_t n_tx, uint32_t n_ty,
+                                       uint32_t ty0, uint32_t ty1, MotionVec *mv_out) {
+    static const int kCoarse[8][2] = {
+        {-4, 0}, {4, 0}, {0, -4}, {0, 4}, {-4, -4}, {-4, 4}, {4, -4}, {4, 4}
+    };
+    static const int kFine[8][2] = {
+        {-2, 0}, {2, 0}, {0, -2}, {0, 2}, {-2, -2}, {-2, 2}, {2, -2}, {2, 2}
+    };
+
+    auto eval_sad = [&](uint32_t bx0, uint32_t by0, uint32_t bx1, uint32_t by1, int dy, int dx) -> float {
+        if ((int)by0 + dy < 0 || (int)by1 + dy > (int)H ||
+            (int)bx0 + dx < 0 || (int)bx1 + dx > (int)W) {
+            return 1e30f;
+        }
+        float sad = 0.0f;
+        for (uint32_t y = by0; y < by1; y += 2U) {
+            const float *r0 = L_ref + (size_t)y * W;
+            const float *rn = L_nbr + (size_t)((int)y + dy) * W + dx;
+            for (uint32_t x = bx0; x < bx1; x += 2U) {
+                sad += std::fabs(r0[x] - rn[x]);
+            }
+        }
+        return sad;
+    };
+
+    for (uint32_t ty = ty0; ty < ty1; ++ty) {
+        const uint32_t by0 = ty * 16U;
+        const uint32_t by1 = std::min(H, by0 + 16U);
+        for (uint32_t tx = 0; tx < n_tx; ++tx) {
+            const uint32_t bx0 = tx * 16U;
+            const uint32_t bx1 = std::min(W, bx0 + 16U);
+            float best_sad = eval_sad(bx0, by0, bx1, by1, 0, 0) * 0.94f;
+            int best_dy = 0, best_dx = 0;
+            for (int k = 0; k < 8; ++k) {
+                float s = eval_sad(bx0, by0, bx1, by1, kCoarse[k][0], kCoarse[k][1]);
+                if (s < best_sad) {
+                    best_sad = s;
+                    best_dy = kCoarse[k][0];
+                    best_dx = kCoarse[k][1];
+                }
+            }
+            const int c_dy = best_dy, c_dx = best_dx;
+            for (int k = 0; k < 8; ++k) {
+                int cand_y = c_dy + kFine[k][0];
+                int cand_x = c_dx + kFine[k][1];
+                float s = eval_sad(bx0, by0, bx1, by1, cand_y, cand_x);
+                if (s < best_sad) {
+                    best_sad = s;
+                    best_dy = cand_y;
+                    best_dx = cand_x;
+                }
+            }
+            mv_out[(size_t)ty * n_tx + tx] = { (int8_t)best_dy, (int8_t)best_dx };
+        }
+    }
+}
+
+static void denoise_temporal_bayer_rows(const TemporalSlot &ref_slot,
+                                        const std::vector<const TemporalSlot *> &nbrs,
+                                        const std::vector<std::vector<MotionVec>> &mvs,
+                                        uint32_t W, uint32_t H, uint32_t n_tx,
+                                        uint32_t y0, uint32_t y1,
+                                        const GainMapSampler &shading,
+                                        float strength, float *out_L) {
+    const float *L_t = ref_slot.L.data();
+    const bool use_gm = shading.has_any;
+    const size_t n_nb = nbrs.size();
+    const float str_scale = std::max(0.1f, strength);
+
+    auto clamp_same_parity = [](int coord, int limit) -> uint32_t {
+        if (coord < 0) return (uint32_t)(coord & 1);
+        if (coord >= limit) {
+            int top = (limit - 1);
+            return (uint32_t)(((top & 1) == (coord & 1)) ? top : std::max(0, top - 1));
+        }
+        return (uint32_t)coord;
+    };
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        const uint32_t ty = y >> 4;
+        const int y_phase = (int)(y & 1U) * 2;
+        const uint32_t ym2 = clamp_same_parity((int)y - 2, (int)H);
+        const uint32_t yp2 = clamp_same_parity((int)y + 2, (int)H);
+        const float *rt_m2 = L_t + (size_t)ym2 * W;
+        const float *rt_0  = L_t + (size_t)y * W;
+        const float *rt_p2 = L_t + (size_t)yp2 * W;
+        float *dst = out_L + (size_t)y * W;
+
+        for (uint32_t x = 0; x < W; ++x) {
+            const uint32_t tx = x >> 4;
+            const uint32_t xm2 = clamp_same_parity((int)x - 2, (int)W);
+            const uint32_t xp2 = clamp_same_parity((int)x + 2, (int)W);
+
+            const float c0 = rt_0[x];
+            const float mu = (1.0f / 9.0f) * (
+                rt_m2[xm2] + rt_m2[x] + rt_m2[xp2] +
+                rt_0[xm2]  + c0       + rt_0[xp2]  +
+                rt_p2[xm2] + rt_p2[x] + rt_p2[xp2]
+            );
+            const float gm = use_gm ? shading.sample(y_phase + (int)(x & 1U), y, x) : 1.0f;
+            const float gm2 = gm * gm;
+            const float var_t = std::max(1e-8f, (ref_slot.fc.noise_s * std::max(0.0f, mu) + ref_slot.fc.noise_o) * gm2) * str_scale;
+
+            float acc = c0;
+            float w_sum = 1.0f;
+
+            for (size_t k = 0; k < n_nb; ++k) {
+                const MotionVec mv = mvs[k][(size_t)ty * n_tx + tx];
+                const int yn = (int)y + (int)mv.dy;
+                const int xn = (int)x + (int)mv.dx;
+                if (yn < 0 || yn >= (int)H || xn < 0 || xn >= (int)W) continue;
+
+                const float *L_k = nbrs[k]->L.data();
+                const float ck = L_k[(size_t)yn * W + (uint32_t)xn];
+                const float var_k = std::max(1e-8f, (nbrs[k]->fc.noise_s * std::max(0.0f, mu) + nbrs[k]->fc.noise_o) * gm2) * str_scale;
+                const float var_pair = var_t + var_k;
+
+                const float d0 = c0 - ck;
+                if (d0 * d0 > 12.0f * var_pair) continue;
+
+                float d2 = 0.0f;
+                if (y >= 2U && y + 2U < H && x >= 2U && x + 2U < W &&
+                    yn >= 2 && yn + 2 < (int)H && xn >= 2 && xn + 2 < (int)W) {
+                    const float *rk_m2 = L_k + (size_t)(yn - 2) * W;
+                    const float *rk_0  = L_k + (size_t)yn * W;
+                    const float *rk_p2 = L_k + (size_t)(yn + 2) * W;
+                    const uint32_t uxn = (uint32_t)xn;
+                    float e0 = rt_m2[x - 2U] - rk_m2[uxn - 2U];
+                    float e1 = rt_m2[x]      - rk_m2[uxn];
+                    float e2 = rt_m2[x + 2U] - rk_m2[uxn + 2U];
+                    float e3 = rt_0[x - 2U]  - rk_0[uxn - 2U];
+                    float e5 = rt_0[x + 2U]  - rk_0[uxn + 2U];
+                    float e6 = rt_p2[x - 2U] - rk_p2[uxn - 2U];
+                    float e7 = rt_p2[x]      - rk_p2[uxn];
+                    float e8 = rt_p2[x + 2U] - rk_p2[uxn + 2U];
+                    d2 = (1.0f / 9.0f) * (e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3 + d0 * d0 + e5 * e5 + e6 * e6 + e7 * e7 + e8 * e8);
+                } else {
+                    d2 = d0 * d0;
+                }
+
+                const float excess = std::max(0.0f, d2 - var_pair);
+                float w = var_t / (var_t + 2.0f * excess);
+                if (d2 > 2.2f * var_pair) {
+                    w *= std::exp(-0.70f * (d2 - 2.2f * var_pair) / var_pair);
+                }
+                acc += w * ck;
+                w_sum += w;
+            }
+            dst[x] = acc / w_sum;
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -567,12 +859,15 @@ int main(int argc, char **argv) {
     const char *spec_path = nullptr;
     const char *out_raw_path = nullptr;
     const char *demosaic_mode = "ha";
+    const char *temporal_mode = "off";
+    float temporal_strength = 1.0f;
     uint64_t slice_offset = 0, slice_size = 0;
     uint32_t slice_w = 0, slice_h = 0, slice_bits = 12;
     const char *slice_cfa = "RGGB";
     uint32_t n_threads = 4;
     bool allow_recover = false;
     bool enable_dpc = true;
+    bool enable_ca = true;
 
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--clip") && i + 1 < argc) clip_path = argv[++i];
@@ -586,19 +881,36 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--spec") && i + 1 < argc) spec_path = argv[++i];
         else if (!std::strcmp(argv[i], "--output-raw") && i + 1 < argc) out_raw_path = argv[++i];
         else if (!std::strcmp(argv[i], "--demosaic") && i + 1 < argc) demosaic_mode = argv[++i];
+        else if (!std::strcmp(argv[i], "--temporal-denoise") && i + 1 < argc) temporal_mode = argv[++i];
+        else if (!std::strcmp(argv[i], "--temporal-strength") && i + 1 < argc) temporal_strength = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--dpc") && i + 1 < argc) {
             const char *v = argv[++i];
             enable_dpc = (std::strcmp(v, "off") != 0 && std::strcmp(v, "0") != 0);
+        }
+        else if (!std::strcmp(argv[i], "--ca-correct") && i + 1 < argc) {
+            const char *v = argv[++i];
+            enable_ca = (std::strcmp(v, "off") != 0 && std::strcmp(v, "0") != 0);
         }
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) n_threads = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--recover")) allow_recover = true;
         else if (!std::strcmp(argv[i], "--help")) {
             std::printf("usage:\n"
                         "  gpr_render_pipe --clip clip.gvid [--spec cal_look.txt] [--demosaic ha|bilinear]\n"
-                        "    [--dpc on|off] [--threads 4] [--recover] [--output-raw out.rgb48]\n"
+                        "    [--dpc on|off] [--ca-correct on|off] [--temporal-denoise off|3f|5f]\n"
+                        "    [--temporal-strength 1.0] [--threads 4] [--recover] [--output-raw out.rgb48]\n"
                         "  gpr_render_pipe --decode-slice clip.gvid --offset OFF --size SZ --width W --height H --sample-bits 12 --cfa BGGR\n");
             return 0;
         }
+    }
+
+    uint32_t temp_radius = 0;
+    if (!std::strcmp(temporal_mode, "off") || !std::strcmp(temporal_mode, "0")) temp_radius = 0;
+    else if (!std::strcmp(temporal_mode, "3f") || !std::strcmp(temporal_mode, "3")) temp_radius = 1;
+    else if (!std::strcmp(temporal_mode, "5f") || !std::strcmp(temporal_mode, "5") ||
+             !std::strcmp(temporal_mode, "on") || !std::strcmp(temporal_mode, "auto") || !std::strcmp(temporal_mode, "1")) temp_radius = 2;
+    else {
+        std::fprintf(stderr, "gpr_render_pipe: unsupported --temporal-denoise %s (use off, 3f, or 5f)\n", temporal_mode);
+        return 1;
     }
 
     const bool use_ha = (std::strcmp(demosaic_mode, "bilinear") != 0);
@@ -654,7 +966,8 @@ int main(int argc, char **argv) {
     LookSpec look{};
     std::vector<FrameCal> cal_frames;
     GainMapSampler shading{};
-    if (spec_path && !parse_spec_file(spec_path, &look, &cal_frames, &shading)) {
+    WarpSpec warp{};
+    if (spec_path && !parse_spec_file(spec_path, &look, &cal_frames, &shading, &warp)) {
         std::fprintf(stderr, "gpr_render_pipe: failed to read --spec %s\n", spec_path);
         return 1;
     }
@@ -679,6 +992,7 @@ int main(int argc, char **argv) {
     const uint32_t H = info.video.height;
     const uint32_t bits = info.video.sample_bits;
     shading.prepare(W, H);
+    const bool use_warp = enable_ca && warp.is_nontrivial();
 
     int ry = 0, rx = 0, by = 1, bx = 1;
     for (int i = 0; i < 4; ++i) {
@@ -704,28 +1018,99 @@ int main(int argc, char **argv) {
         }
     }
 
+    const uint32_t eff_threads = std::min(n_threads, std::max(1U, H / 8U));
+    const uint32_t ring_cap = 2U * temp_radius + 1U;
+    std::vector<TemporalSlot> ring(ring_cap);
+    for (auto &sl : ring) sl.L.resize((size_t)W * H);
+
     std::vector<uint16_t> bayer;
-    std::vector<float> L_plane((size_t)W * H);
+    std::vector<float> L_work((temp_radius > 0U) ? ((size_t)W * H) : 0U);
     std::vector<float> G_plane(use_ha ? ((size_t)W * H) : 0U);
+    std::vector<float> rgb_lin(use_warp ? ((size_t)W * H * 3U) : 0U);
     std::vector<uint16_t> rgb48((size_t)W * H * 3);
+    const uint32_t n_tx = (W + 15U) / 16U;
+    const uint32_t n_ty = (H + 15U) / 16U;
+    std::vector<std::vector<MotionVec>> mvs(2U * temp_radius);
+    for (auto &mv : mvs) mv.resize((size_t)n_tx * n_ty);
+
+    uint64_t loaded_count = 0;
     uint64_t rendered = 0;
     int step_rc = 0;
+    bool stream_finished = false;
     gpr_gvid_frame_view fview{};
 
-    while ((step_rc = gpr_gvid_reader_next(reader, &fview)) == GPR_GVID_FRAME) {
+    auto load_one_frame = [&]() -> bool {
+        if (stream_finished) return false;
+        step_rc = gpr_gvid_reader_next(reader, &fview);
+        if (step_rc != GPR_GVID_FRAME) {
+            stream_finished = true;
+            return false;
+        }
         if (!decode_frame_payload(fview.payload, fview.payload_size, W, H, bits, info.video.cfa, &bayer)) {
-            std::fprintf(stderr, "gpr_render_pipe: failed decoding frame %llu\n", (unsigned long long)rendered);
+            std::fprintf(stderr, "gpr_render_pipe: failed decoding frame %llu\n", (unsigned long long)loaded_count);
             step_rc = GPR_GVID_INVALID;
-            break;
+            stream_finished = true;
+            return false;
         }
-        const FrameCal &fc = cal_frames.empty()
-                             ? default_cal
-                             : cal_frames[std::min((size_t)rendered, cal_frames.size() - 1)];
-        if (fc.black != prev_black || fc.white != prev_white) {
-            tables->update_input_range(fc.black, fc.white);
-            prev_black = fc.black;
-            prev_white = fc.white;
+        TemporalSlot &dst_slot = ring[(size_t)(loaded_count % ring_cap)];
+        dst_slot.index = loaded_count;
+        dst_slot.valid = true;
+        dst_slot.fc = cal_frames.empty()
+                      ? default_cal
+                      : cal_frames[std::min((size_t)loaded_count, cal_frames.size() - 1)];
+        if (dst_slot.fc.black != prev_black || dst_slot.fc.white != prev_white) {
+            tables->update_input_range(dst_slot.fc.black, dst_slot.fc.white);
+            prev_black = dst_slot.fc.black;
+            prev_white = dst_slot.fc.white;
         }
+        const int32_t min_margin_adu = std::max<int32_t>(24, (int32_t)((dst_slot.fc.white - dst_slot.fc.black) / 96.0f));
+        parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+            prepare_linear_bayer_rows(bayer.data(), W, H, y0, y1, enable_dpc,
+                                      min_margin_adu, *tables, shading, dst_slot.L.data());
+        });
+        loaded_count++;
+        return true;
+    };
+
+    for (uint32_t pre = 0; pre <= temp_radius; ++pre) {
+        if (!load_one_frame()) break;
+    }
+
+    while (rendered < loaded_count && step_rc != GPR_GVID_INVALID) {
+        while (!stream_finished && loaded_count <= rendered + temp_radius) {
+            load_one_frame();
+        }
+        if (step_rc == GPR_GVID_INVALID) break;
+
+        const TemporalSlot &cur = ring[(size_t)(rendered % ring_cap)];
+        const FrameCal &fc = cur.fc;
+        const float *L_src = cur.L.data();
+
+        if (temp_radius > 0U) {
+            std::vector<const TemporalSlot *> nbrs;
+            uint64_t lo = (rendered > temp_radius) ? (rendered - temp_radius) : (uint64_t)0;
+            uint64_t hi = std::min<uint64_t>(loaded_count - 1U, rendered + temp_radius);
+            for (uint64_t k = lo; k <= hi; ++k) {
+                if (k == rendered) continue;
+                const TemporalSlot &cand = ring[(size_t)(k % ring_cap)];
+                if (cand.valid && cand.index == k) nbrs.push_back(&cand);
+            }
+            if (!nbrs.empty()) {
+                const uint32_t mv_threads = std::min(eff_threads, std::max(1U, n_ty));
+                for (size_t ni = 0; ni < nbrs.size(); ++ni) {
+                    parallel_for_rows(n_ty, mv_threads, [&](uint32_t ty0, uint32_t ty1) {
+                        estimate_even_block_motion(cur.L.data(), nbrs[ni]->L.data(),
+                                                   W, H, n_tx, n_ty, ty0, ty1, mvs[ni].data());
+                    });
+                }
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    denoise_temporal_bayer_rows(cur, nbrs, mvs, W, H, n_tx, y0, y1,
+                                                shading, temporal_strength, L_work.data());
+                });
+                L_src = L_work.data();
+            }
+        }
+
         float mw[9];
         for (int r = 0; r < 3; ++r) {
             mw[r * 3 + 0] = fc.m[r * 3 + 0] * fc.wb[0];
@@ -733,27 +1118,39 @@ int main(int argc, char **argv) {
             mw[r * 3 + 2] = fc.m[r * 3 + 2] * fc.wb[2];
         }
 
-        const int32_t min_margin_adu = std::max<int32_t>(24, (int32_t)((fc.white - fc.black) / 96.0f));
-        const uint32_t eff_threads = std::min(n_threads, std::max(1U, H / 8U));
-
-        parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
-            prepare_linear_bayer_rows(bayer.data(), W, H, y0, y1, enable_dpc,
-                                      min_margin_adu, *tables, shading, L_plane.data());
-        });
-
         if (use_ha) {
             parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
-                demosaic_ha_green_rows(L_plane.data(), W, H, y0, y1, ry, rx, by, bx, G_plane.data());
+                demosaic_ha_green_rows(L_src, W, H, y0, y1, ry, rx, by, bx, G_plane.data());
             });
-            parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
-                render_ha_rows(L_plane.data(), G_plane.data(), W, H, y0, y1,
-                               ry, rx, by, bx, mw, look, *tables, rendered, rgb48.data());
-            });
+            if (use_warp) {
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    render_ha_rows(L_src, G_plane.data(), W, H, y0, y1,
+                                   ry, rx, by, bx, mw, look, *tables, rendered, nullptr, rgb_lin.data());
+                });
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    warp_and_grade_rows(rgb_lin.data(), W, H, y0, y1, warp, mw, look, *tables, rendered, rgb48.data());
+                });
+            } else {
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    render_ha_rows(L_src, G_plane.data(), W, H, y0, y1,
+                                   ry, rx, by, bx, mw, look, *tables, rendered, rgb48.data());
+                });
+            }
         } else {
-            parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
-                render_bilinear_rows(L_plane.data(), W, H, y0, y1,
-                                     ry, rx, by, bx, mw, look, *tables, rendered, rgb48.data());
-            });
+            if (use_warp) {
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    render_bilinear_rows(L_src, W, H, y0, y1,
+                                         ry, rx, by, bx, mw, look, *tables, rendered, nullptr, rgb_lin.data());
+                });
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    warp_and_grade_rows(rgb_lin.data(), W, H, y0, y1, warp, mw, look, *tables, rendered, rgb48.data());
+                });
+            } else {
+                parallel_for_rows(H, eff_threads, [&](uint32_t y0, uint32_t y1) {
+                    render_bilinear_rows(L_src, W, H, y0, y1,
+                                         ry, rx, by, bx, mw, look, *tables, rendered, rgb48.data());
+                });
+            }
         }
 
         if (std::fwrite(rgb48.data(), sizeof(uint16_t), rgb48.size(), out_fp) != rgb48.size()) {
@@ -762,6 +1159,9 @@ int main(int argc, char **argv) {
             break;
         }
         rendered++;
+        if (temp_radius == 0U && !stream_finished) {
+            load_one_frame();
+        }
     }
 
     if (out_fp != stdout) std::fclose(out_fp);

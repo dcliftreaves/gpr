@@ -126,11 +126,18 @@ def pcm_hash(path, ffmpeg):
 
 
 def timecode_flags(path, info, scale):
-    """Restore the tmcd drop flag omitted by FFmpeg when copying that track.
+    """Restore the canonical tmcd sample description after FFmpeg stream-copy.
 
-    Only the generated timecode sample description is changed. Video bytes,
-    packet locations and timing tables retain their original extents.
+    FFmpeg's MOV muxer omits the drop-frame flag (and in FFmpeg 9+ rewrites the
+    tmcd stsd clock/frameDuration from the single-packet data stream) when
+    copying a tmcd track. Only the 36-byte timecode sample description is
+    updated in place; video bytes, packet locations and timing tables retain
+    their original extents.
     """
+    nominal = (info['fps_num']+info['fps_den']-1)//info['fps_den']
+    exact_period, rem = divmod(scale*info['fps_den'], info['fps_num'])
+    if rem or not (0 < scale <= 0xffffffff) or not (0 < exact_period <= 0xffffffff) or not (0 < nominal <= 255):
+        raise ValueError('timecode sample description clock/rate differs')
     with Path(path).open('r+b') as file:
         def atoms(start, end):
             while start < end:
@@ -166,10 +173,9 @@ def timecode_flags(path, info, scale):
         if len(descriptions) != 1 or descriptions[0][1] < 36:
             raise ValueError('expected one complete timecode sample description')
         offset = descriptions[0][0]
-        file.seek(offset+20); flags, actual_scale, period = struct.unpack('>III', file.read(12))
-        if actual_scale != scale or Fraction(period, scale) != Fraction(info['fps_den'], info['fps_num']):
-            raise ValueError('timecode sample description clock/rate differs')
-        file.seek(offset+20); file.write(struct.pack('>I', (flags & ~1) | int(info['drop_frame'])))
+        file.seek(offset+20); flags, = struct.unpack('>I', file.read(4))
+        file.seek(offset+20)
+        file.write(struct.pack('>IIIB', (flags & ~1) | int(info['drop_frame']), scale, exact_period, nominal))
 
 
 def auxiliary(path, probe, ffmpeg=None, parsed=None):
