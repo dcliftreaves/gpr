@@ -678,255 +678,499 @@ static void tje_append_vec(void *ctx, void *data, int size) {
     vec->insert(vec->end(), p, p + size);
 }
 
-/* Self-contained dark-mode Cinema Monitor HUD (HTML5 + Canvas Histogram + Focus Peak Hold). */
+/* Self-contained Blackmagic-inspired Universal Cinema Monitor PWA (Android, Windows, Linux, iOS). */
 static const char kMonitorHtml[] = R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="GPR Cinema">
-<meta name="theme-color" content="#0b0c0e">
+<meta name="apple-mobile-web-app-title" content="GPR Monitor">
+<meta name="theme-color" content="#000000">
 <link rel="manifest" href="/manifest.json">
-<title>GPR Cinema Monitor — Pi HQ RAW</title>
+<title>GPR Cinema Monitor</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace}
-body{background:#0b0c0e;color:#e6e8ec;display:flex;flex-direction:column;min-height:100vh;user-select:none}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:10px 14px;background:#14161a;border-bottom:1px solid #262a32;gap:8px}
-.badge{padding:4px 9px;border-radius:5px;background:#1e2229;font-size:12px;font-weight:600;letter-spacing:.3px}
-.badge.rec{background:#d92626;color:#fff;animation:pulse 1s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}
-main{flex:1;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;padding:10px;gap:14px}
-.vf-wrap{position:relative;max-width:820px;width:100%;aspect-ratio:4/3;background:#000;border:1px solid #2a2e37;border-radius:8px;overflow:hidden}
-.vf-wrap img{width:100%;height:100%;object-fit:contain;display:block}
-.guide{position:absolute;inset:12.5% 0;border-top:1px dashed rgba(255,255,255,.28);border-bottom:1px dashed rgba(255,255,255,.28);pointer-events:none}
-.cross{position:absolute;left:50%;top:50%;width:24px;height:24px;transform:translate(-50%,-50%);pointer-events:none}
-.cross:before,.cross:after{content:"";position:absolute;background:rgba(255,255,255,.45)}
-.cross:before{left:11px;top:0;width:2px;height:24px}.cross:after{top:11px;left:0;height:2px;width:24px}
-.zbox{position:absolute;width:26%;height:26%;border:1px solid rgba(96,165,250,.75);background:rgba(11,12,14,.42);border-radius:5px;padding:3px 6px;font-size:11px;font-weight:700;pointer-events:none;display:flex;align-items:flex-start;justify-content:space-between}
-.panel{width:320px;max-width:100%;background:#14161a;border:1px solid #262a32;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:11px}
-.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between}
-button,select{background:#22262e;color:#e6e8ec;border:1px solid #353b47;border-radius:6px;padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer}
-button.on{background:#1967d2;border-color:#4285f4;color:#fff}
-button.recbtn{width:100%;padding:13px;font-size:15px;background:#b91c1c;border-color:#ef4444;color:#fff;border-radius:8px}
-button.recbtn.active{background:#374151;border-color:#9ca3af}
-.meter{height:10px;background:#22262e;border-radius:5px;overflow:hidden;position:relative}
-.meter-fill{height:100%;background:#10b981;width:0%;transition:width .12s}
-.meter-peak{position:absolute;top:0;bottom:0;width:2px;background:#f59e0b}
-canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px solid #242830}
-.lbl{font-size:11px;color:#9aa1ae;text-transform:uppercase;letter-spacing:.5px}
-.val{font-size:13px;font-weight:700}
+:root{--bg:#000;--glass:rgba(8,10,14,.78);--bd:rgba(255,255,255,.14);--acc:#f97316;--red:#ef4444;--grn:#22c55e;--cyn:#22d3ee;--mut:rgba(255,255,255,.55);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;color:#fff;font-family:var(--sans)}
+#stage{position:fixed;inset:0;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#vf{width:100%;height:100%;object-fit:contain;display:block;transition:filter .15s}
+#tally{position:fixed;inset:0;border:4px solid var(--red);border-radius:4px;pointer-events:none;opacity:0;transition:opacity .12s;z-index:20;box-shadow:inset 0 0 18px rgba(239,68,68,.55)}
+#tally.on{opacity:1}
+#guideCanvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:8}
+#zoomBadge{position:fixed;top:64px;left:16px;background:#facc15;color:#000;font:800 11px var(--mono);padding:4px 10px;border-radius:99px;z-index:25;display:none}
+#toast{position:fixed;top:66px;left:50%;transform:translateX(-50%);background:rgba(12,14,18,.92);border:1px solid var(--acc);color:#fff;font:700 11px var(--mono);padding:6px 14px;border-radius:99px;z-index:40;opacity:0;pointer-events:none;transition:opacity .18s;white-space:nowrap}
+#toast.show{opacity:1}
+#zones{position:fixed;inset:0;pointer-events:none;z-index:9;display:none}
+.zbox{position:absolute;width:22%;height:20%;border:1.5px solid var(--acc);background:rgba(0,0,0,.45);border-radius:6px;padding:4px 7px;font:700 11px var(--mono);display:flex;justify-content:space-between;align-items:flex-start}
+#hud{position:fixed;inset:0;pointer-events:none;z-index:15;transition:opacity .18s}
+#hud.hidden{opacity:0;pointer-events:none}
+#cleanBtn{position:fixed;top:12px;right:12px;z-index:30;background:rgba(0,0,0,.65);border:1px solid var(--bd);color:#fff;font:700 10px var(--mono);padding:6px 10px;border-radius:99px;cursor:pointer;display:none}
+#topbar{position:absolute;top:max(8px,env(safe-area-inset-top));left:10px;right:10px;display:flex;align-items:center;gap:6px;pointer-events:auto;overflow-x:auto;scrollbar-width:none;padding:5px 8px;background:var(--glass);backdrop-filter:blur(10px);border:1px solid var(--bd);border-radius:12px}
+#topbar::-webkit-scrollbar{display:none}
+.pill{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.10);border-radius:8px;padding:4px 8px;cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;min-width:52px;flex-shrink:0}
+.pill .k{font:700 8px var(--mono);color:var(--mut);letter-spacing:.4px}
+.pill .v{font:800 12px var(--mono);color:#fff;white-space:nowrap}
+.pill.act{background:rgba(249,115,22,.22);border-color:var(--acc)}
+.pill.act .k,.pill.act .v{color:var(--acc)}
+.spacer{flex:1;min-width:6px}
+.tc{font:800 13px var(--mono);padding:4px 9px;border-radius:7px;background:rgba(255,255,255,.06);white-space:nowrap;flex-shrink:0}
+.tc.rec{background:rgba(239,68,68,.24);color:#fca5a5;border:1px solid rgba(239,68,68,.6)}
+.ssd{font:700 10px var(--mono);color:var(--mut);text-align:right;white-space:nowrap;flex-shrink:0;padding:0 4px}
+#rail{position:absolute;right:max(10px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:center;gap:10px;padding:10px 7px;background:var(--glass);backdrop-filter:blur(10px);border:1px solid var(--bd);border-radius:16px;pointer-events:auto}
+#recBtn{width:56px;height:56px;border-radius:50%;border:3px solid rgba(255,255,255,.88);background:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer}
+#recDot{width:40px;height:40px;border-radius:50%;background:var(--red);transition:all .14s}
+#recBtn.rec #recDot{width:22px;height:22px;border-radius:5px;box-shadow:0 0 12px rgba(239,68,68,.8)}
+.rbtn{width:44px;height:40px;border-radius:9px;background:rgba(255,255,255,.08);border:1px solid transparent;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;cursor:pointer;font:800 8px var(--mono)}
+.rbtn.act{background:rgba(249,115,22,.20);border-color:var(--acc);color:var(--acc)}
+.rbtn .ic{font-size:14px;line-height:1}
+#dock{position:absolute;left:10px;right:74px;bottom:max(10px,env(safe-area-inset-bottom));display:flex;align-items:flex-end;gap:8px;pointer-events:auto;flex-wrap:wrap}
+#scopeBox{background:rgba(6,8,12,.86);border:1px solid var(--bd);border-radius:10px;padding:7px;display:flex;flex-direction:column;gap:5px}
+.shead{display:flex;align-items:center;gap:4px;font:700 8px var(--mono)}
+.stab{padding:2px 5px;border-radius:4px;background:rgba(255,255,255,.08);color:rgba(255,255,255,.7);cursor:pointer;border:none;font:700 8px var(--mono)}
+.stab.act{background:var(--acc);color:#000}
+#scopeCanvas{width:236px;height:78px;border-radius:6px;background:#05070a;border:1px solid rgba(255,255,255,.12);cursor:pointer;display:block}
+#scopeBox.big #scopeCanvas{width:380px;height:158px}
+#assists{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.apill{background:rgba(10,12,16,.80);border:1px solid var(--bd);color:#fff;font:800 10px var(--mono);padding:7px 10px;border-radius:99px;cursor:pointer}
+.apill.act{background:var(--acc);border-color:var(--acc);color:#000}
+#drawer{position:absolute;top:64px;left:12px;right:78px;max-width:680px;background:rgba(10,12,16,.93);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:12px;pointer-events:auto;display:none;z-index:25}
+#drawer.open{display:block}
+.dhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;font:800 9px var(--mono);color:var(--mut);letter-spacing:.6px}
+.dclose{background:none;border:none;color:var(--mut);font-size:16px;cursor:pointer;padding:0 4px}
+.drow{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.opt{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.12);color:#fff;font:700 11px var(--mono);padding:7px 11px;border-radius:99px;cursor:pointer}
+.opt.act{background:var(--acc);border-color:var(--acc);color:#000}
+.fcard{width:118px;padding:8px;border-radius:10px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);cursor:pointer;text-align:left;color:#fff}
+.fcard.act{background:rgba(249,115,22,.20);border-color:var(--acc)}
+.fbadge{display:inline-block;font:900 10px var(--mono);padding:2px 6px;border-radius:4px;margin-bottom:4px}
+.dnote{font:500 10px var(--sans);color:var(--mut);margin-top:7px;line-height:1.35}
+.take-row{display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border-radius:7px;background:rgba(255,255,255,.06);margin-bottom:5px;font:600 11px var(--mono)}
+.take-row a{color:#60a5fa;text-decoration:none}
+@media(max-width:640px){#scopeCanvas{width:196px;height:66px}#scopeBox.big #scopeCanvas{width:290px;height:128px}#dock{right:68px}}
 </style></head><body>
-<header>
-  <div style="display:flex;gap:8px;align-items:center">
-    <span id="recBadge" class="badge">STANDBY</span>
-    <span id="resBadge" class="badge">IMX477 RAW</span>
-    <span id="codecBadge" class="badge">AN01</span>
+<div id="stage">
+  <img id="vf" src="/stream.mjpg" crossorigin="anonymous" alt="Live Viewfinder">
+</div>
+<canvas id="guideCanvas"></canvas>
+<div id="tally"></div>
+<div id="zoomBadge">1:1 RAW FOCUS ZOOM</div>
+<div id="toast"></div>
+<div id="zones">
+  <div id="zb0" class="zbox" style="left:6%;top:14%"><span>TL</span><span id="zv0">0.0</span></div>
+  <div id="zb1" class="zbox" style="right:14%;top:14%"><span>TR</span><span id="zv1">0.0</span></div>
+  <div id="zb2" class="zbox" style="left:39%;top:40%"><span>CTR</span><span id="zv2">0.0</span></div>
+  <div id="zb3" class="zbox" style="left:6%;bottom:20%"><span>BL</span><span id="zv3">0.0</span></div>
+  <div id="zb4" class="zbox" style="right:14%;bottom:20%"><span>BR</span><span id="zv4">0.0</span></div>
+</div>
+<button id="cleanBtn" onclick="toggleHud()">SHOW HUD</button>
+
+<div id="hud">
+  <div id="topbar">
+    <div class="pill" id="pRes" onclick="toggleDrawer('res')"><span class="k">RES</span><span class="v" id="vRes">2028×1520</span></div>
+    <div class="pill" id="pFps" onclick="toggleDrawer('fps')"><span class="k">FPS</span><span class="v" id="vFps">24</span></div>
+    <div class="pill" id="pShut" onclick="toggleDrawer('shutter')"><span class="k">SHUTTER</span><span class="v" id="vShut">AUTO</span></div>
+    <div class="pill" id="pIso" onclick="toggleDrawer('iso')"><span class="k">ISO</span><span class="v" id="vIso">100</span></div>
+    <div class="pill" id="pWb" onclick="toggleDrawer('wb')"><span class="k">WB</span><span class="v" id="vWb">5000K</span></div>
+    <div class="pill" id="pLens" onclick="toggleDrawer('lens')"><span class="k">LENS</span><span class="v" id="vLens">16mm f/1.4</span></div>
+    <div class="pill" id="pCodec" onclick="toggleDrawer('codec')"><span class="k">RAW</span><span class="v" id="vCodec">AN02</span></div>
+    <div class="spacer"></div>
+    <div class="tc" id="vTc">00:00:00:00</div>
+    <div class="ssd" id="vSsd">-- GB<br>--m</div>
   </div>
-  <div style="display:flex;gap:8px;align-items:center">
-    <span id="expBadge" class="badge">1/48s · ISO 100</span>
-    <span id="wbBadge" class="badge">5000K</span>
-    <span id="diskBadge" class="badge">SSD -- GB</span>
+
+  <div id="drawer">
+    <div class="dhead"><span id="dTitle">CONTROL</span><button class="dclose" onclick="toggleDrawer('')">✕</button></div>
+    <div id="dBody"></div>
   </div>
-</header>
-<main>
-  <div class="vf-wrap" onclick="ctrl('zoom',state.focus_zoom?0:1)" title="Tap viewfinder to toggle 1:1 RAW Focus Magnifier">
-    <img id="vf" src="/stream.mjpg" alt="Live Viewfinder">
-    <div class="guide"></div><div class="cross"></div>
-    <div id="zoneGrid" style="display:none">
-      <div id="zb0" class="zbox" style="left:6%;top:6%"><span>TL</span><span id="zv0">0.0</span></div>
-      <div id="zb1" class="zbox" style="right:6%;top:6%"><span>TR</span><span id="zv1">0.0</span></div>
-      <div id="zb2" class="zbox" style="left:37%;top:37%"><span>CTR</span><span id="zv2">0.0</span></div>
-      <div id="zb3" class="zbox" style="left:6%;bottom:6%"><span>BL</span><span id="zv3">0.0</span></div>
-      <div id="zb4" class="zbox" style="right:6%;bottom:6%"><span>BR</span><span id="zv4">0.0</span></div>
-    </div>
-    <span id="zoomBadge" class="badge" style="display:none;position:absolute;top:10px;left:10px;background:#f59e0b;color:#000">1:1 RAW FOCUS ZOOM</span>
+
+  <div id="rail">
+    <button id="recBtn" onclick="toggleRec()" title="Record / Stop (Space)"><div id="recDot"></div></button>
+    <button class="rbtn" id="rZoom" onclick="ctrl('zoom',state.focus_zoom?0:1)" title="1:1 Focus Zoom (Z)"><span class="ic">⊕</span><span>1:1</span></button>
+    <button class="rbtn" id="rLook" onclick="toggleDrawer('look')" title="Film Packs & LUT"><span class="ic">◈</span><span id="rLookLbl">STD</span></button>
+    <button class="rbtn" id="rTakes" onclick="toggleDrawer('takes')" title="Recorded Takes"><span class="ic">▤</span><span id="rTakesCnt">0</span></button>
+    <button class="rbtn" onclick="toggleHud()" title="Clean Feed (H)"><span class="ic">◉</span><span>HUD</span></button>
   </div>
-  <div class="panel">
-    <button id="recBtn" class="recbtn" onclick="toggleRec()">● START RECORDING</button>
-    <div>
-      <div class="row"><span class="lbl">Focus Sharpness (Peak Hold)</span>
-        <span class="val"><span id="fCur">0.0</span> / <span id="fPeak" style="color:#f59e0b">0.0</span></span>
+
+  <div id="dock">
+    <div id="scopeBox">
+      <div class="shead">
+        <button class="stab act" data-m="0" onclick="setScope(0)">2D</button>
+        <button class="stab" data-m="1" onclick="setScope(1)">HIST</button>
+        <button class="stab" data-m="2" onclick="setScope(2)">WAVE</button>
+        <button class="stab" data-m="3" onclick="setScope(3)">PARADE</button>
+        <button class="stab" data-m="4" onclick="setScope(4)">VEC</button>
+        <span style="flex:1"></span>
+        <span id="scAvg" style="color:var(--mut)">AVG --%</span>
+        <span id="scClip" style="color:var(--grn);margin-left:4px">OK</span>
+        <button class="stab" onclick="toggleExpandScope()" title="Expand Scope" style="margin-left:3px">⤢</button>
       </div>
-      <div class="meter" style="margin-top:5px" onclick="peakFocus=0">
-        <div id="fBar" class="meter-fill"></div><div id="fMark" class="meter-peak"></div>
-      </div>
-      <div class="row" style="margin-top:4px"><span class="lbl">4-Corner Tilt Balance</span><span id="fBal" class="lbl">--</span></div>
+      <canvas id="scopeCanvas" width="240" height="128" onclick="setScope((scopeMode+1)%5)"></canvas>
     </div>
-    <div>
-      <div class="row"><span id="scopeLbl" class="lbl" style="cursor:pointer" onclick="scopeMode=(scopeMode+1)%2">RGB Histogram (Tap: Waveform)</span><span id="clipName" class="lbl">--</span></div>
-      <canvas id="hist" width="256" height="68" style="margin-top:4px;cursor:pointer" onclick="scopeMode=(scopeMode+1)%2"></canvas>
+    <div id="assists">
+      <button class="apill" id="aPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAK</button>
+      <button class="apill" id="aFalse" onclick="ctrl('false_color',state.false_color?0:1)">FALSE</button>
+      <button class="apill" id="aZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRA</button>
+      <button class="apill" id="aEttr" onclick="triggerEttr()">ETTR</button>
+      <button class="apill" id="aZones" onclick="toggleZones()">5-ZONE</button>
+      <button class="apill" id="aGuide" onclick="toggleDrawer('guides')">2.39:1</button>
     </div>
-    <div class="row">
-      <button id="btnZoom" onclick="ctrl('zoom',state.focus_zoom?0:1)">1:1 ZOOM</button>
-      <button id="btnZones" onclick="toggleZones()">5-ZONE</button>
-      <button id="btnPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAKING</button>
-      <button id="btnFc" onclick="ctrl('false_color',state.false_color?0:1)">FALSE COL</button>
-      <button id="btnView" onclick="cycleView()">FILMIC</button>
-      <button id="btnZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRAS</button>
-      <button id="btnAwb" onclick="ctrl('awb_lock',state.awb_locked?0:1)">AWB LOCK</button>
-      <button id="btnEttr" onclick="ctrl('ettr',state.ettr?0:1)">ETTR</button>
-    </div>
-    <div class="row">
-      <span class="lbl">Angle</span>
-      <select id="selShut" onchange="setExposure()">
-        <option value="0">Auto AE</option>
-        <option value="a180">180° (Cinema)</option>
-        <option value="a172.8">172.8° (50Hz)</option>
-        <option value="a144">144° (60Hz)</option>
-        <option value="a90">90° (Crisp)</option>
-        <option value="a360">360° (Low-Light)</option>
-      </select>
-      <span class="lbl">Gain</span>
-      <select id="selGain" onchange="setExposure()">
-        <option value="0">Auto</option>
-        <option value="1.0">1x (ISO 100)</option>
-        <option value="2.0">2x (ISO 200)</option>
-        <option value="4.0">4x (ISO 400)</option>
-        <option value="8.0">8x (ISO 800)</option>
-        <option value="16.0">16x (ISO 1600)</option>
-      </select>
-    </div>
-    <div class="row">
-      <span class="lbl">Codec</span>
-      <select id="selCodec" onchange="ctrl('codec',this.value)">
-        <option value="an02">AN02 (Wavelet Photon-Optimal)</option>
-        <option value="an01">AN01 (Photon-Optimal)</option>
-        <option value="bl01">BL01 (Bit-Exact Lossless)</option>
-        <option value="vc5">VC-5 Q3 (Fast Wavelet)</option>
-      </select>
-    </div>
-    <div class="row"><span class="lbl">Frames / Overruns</span><span id="frmTxt" class="val">0 / 0</span></div>
-    <details ontoggle="if(this.open)loadTakes()">
-      <summary class="lbl" style="cursor:pointer">Recorded Takes &amp; Download ▾</summary>
-      <div id="takesList" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:11px;display:flex;flex-direction:column;gap:4px"></div>
-    </details>
   </div>
-</main>
+</div>
+
 <script>
-let state={}, peakFocus=0.1, showZones=false, scopeMode=0;
+const PACKS=[
+  {id:'filmic',badge:'STD',name:'Filmic Neutral',sub:'Log Highlight Rolloff',col:'#f97316',css:''},
+  {id:'2383',badge:'2383',name:'Kodak 2383 Print',sub:'Rich Cinema Contrast',col:'#f59e0b',css:'contrast(1.12) saturate(1.14) sepia(0.08)'},
+  {id:'chrome',badge:'CC',name:'Classic Chrome',sub:'Muted Documentary',col:'#38bdf8',css:'contrast(1.10) saturate(0.76) brightness(0.98)'},
+  {id:'eterna',badge:'ET',name:'Eterna Cinema',sub:'Soft Pastel Shadows',col:'#34d399',css:'contrast(0.92) saturate(0.84) brightness(1.03)'},
+  {id:'800t',badge:'800T',name:'CineStill 800T',sub:'Cool Tungsten Night',col:'#a78bfa',css:'contrast(1.08) saturate(1.12) hue-rotate(-8deg)'},
+  {id:'trix',badge:'BW',name:'Tri-X 400 B&W',sub:'High-Contrast Mono',col:'#e5e7eb',css:'grayscale(1) contrast(1.22)'}
+];
+let state={},activeDrawer='',scopeMode=0,expandScope=false,showZones=false,cleanHud=false;
+let aspectGuide='2.39:1',showThirds=false,showCrosshair=false,lookId='filmic',lookBypass=false,lastEttrHint='';
+const vf=document.getElementById('vf'),sc=document.getElementById('scopeCanvas'),sctx=sc.getContext('2d');
+const off=document.createElement('canvas'); off.width=192; off.height=108; const octx=off.getContext('2d',{willReadFrequently:true});
+let toastT=null;
+function showToast(msg){
+  const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show');
+  clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove('show'),2400);
+}
+async function ctrl(k,v){ await fetch(`/control?${k}=${encodeURIComponent(v)}`,{method:'POST'}); poll(); }
+function toggleRec(){
+  const was=state.recording;
+  ctrl('action',was?'stop':'start').then(()=>{ if(was) setTimeout(loadTakes,600); });
+}
+function triggerEttr(){ ctrl('ettr','lock'); showToast('METERING 12-BIT RAW ETTR…'); }
+function toggleHud(){
+  cleanHud=!cleanHud;
+  document.getElementById('hud').classList.toggle('hidden',cleanHud);
+  document.getElementById('cleanBtn').style.display=cleanHud?'block':'none';
+}
 function toggleZones(){
   showZones=!showZones;
-  document.getElementById('zoneGrid').style.display=showZones?'block':'none';
-  document.getElementById('btnZones').className=showZones?'on':'';
+  document.getElementById('zones').style.display=showZones?'block':'none';
+  document.getElementById('aZones').classList.toggle('act',showZones);
 }
-function cycleView(){
-  const cur=(state.view_mode||'filmic');
-  const next=(cur==='filmic')?'logc':(cur==='logc'?'rec709':'filmic');
-  ctrl('view',next);
+function toggleExpandScope(){
+  expandScope=!expandScope;
+  document.getElementById('scopeBox').classList.toggle('big',expandScope);
 }
-async function ctrl(k,v){
-  await fetch(`/control?${k}=${encodeURIComponent(v)}`,{method:'POST'});
-  poll();
+function setScope(m){
+  scopeMode=m;
+  document.querySelectorAll('.stab[data-m]').forEach(b=>b.classList.toggle('act',+b.dataset.m===m));
+  renderScope();
 }
-function toggleRec(){
-  const wasRec=state.recording;
-  ctrl('action', wasRec ? 'stop' : 'start').then(()=>{ if(wasRec) setTimeout(loadTakes,500); });
+function applyLookCss(){
+  const p=PACKS.find(x=>x.id===lookId)||PACKS[0];
+  vf.style.filter=lookBypass?'':p.css;
+  document.getElementById('rLookLbl').textContent=lookBypass?'OFF':p.badge;
+  document.getElementById('rLook').classList.toggle('act',!lookBypass && lookId!=='filmic');
 }
-function setExposure(){
-  let s=document.getElementById('selShut').value;
-  const g=document.getElementById('selGain').value;
-  if(s.startsWith('a')){
-    const deg=parseFloat(s.slice(1)), fps=state.fps||24;
-    s=Math.round((deg/360.0)*(1e6/fps));
+function setLook(id){
+  lookId=id; lookBypass=false; applyLookCss(); ctrl('look',id);
+  renderDrawer();
+}
+function toggleDrawer(name){
+  activeDrawer=(activeDrawer===name)?'':name;
+  const d=document.getElementById('drawer');
+  d.classList.toggle('open',!!activeDrawer);
+  ['Res','Fps','Shut','Iso','Wb','Lens','Codec'].forEach(k=>document.getElementById('p'+k).classList.remove('act'));
+  if(activeDrawer){
+    const map={res:'Res',fps:'Fps',shutter:'Shut',iso:'Iso',wb:'Wb',lens:'Lens',codec:'Codec'};
+    if(map[activeDrawer]) document.getElementById('p'+map[activeDrawer]).classList.add('act');
+    renderDrawer();
+    if(activeDrawer==='takes') loadTakes();
   }
-  fetch(`/control?shutter_us=${s}&gain=${g}`,{method:'POST'}).then(poll);
+}
+function renderDrawer(){
+  const t=document.getElementById('dTitle'), b=document.getElementById('dBody');
+  if(!activeDrawer) return;
+  if(activeDrawer==='res'){
+    t.textContent='SENSOR RESOLUTION (RESTARTS STREAM)';
+    const opts=[['2028×1520 Open Gate','2028x1520'],['2028×1080 2K DCI','2028x1080'],['4056×3040 12MP','4056x3040'],['1332×990 High-FPS','1332x990']];
+    const cur=`${state.width}x${state.height}`;
+    b.innerHTML=`<div class="drow">${opts.map(([l,v])=>`<button class="opt ${cur===v?'act':''}" onclick="ctrl('res','${v}');toggleDrawer('');showToast('SWITCHING TO ${v}…')">${l}</button>`).join('')}</div>`;
+  }else if(activeDrawer==='fps'){
+    t.textContent='FRAME RATE (FPS)';
+    b.innerHTML=`<div class="drow">${[24,25,30,48,50,60].map(f=>`<button class="opt ${state.fps===f?'act':''}" onclick="ctrl('fps',${f});toggleDrawer('')">${f} fps</button>`).join('')}</div>`;
+  }else if(activeDrawer==='shutter'){
+    t.textContent='SHUTTER ANGLE (CINEMA)';
+    const fps=state.fps||24;
+    const opts=[['AUTO',0],['180°',Math.round(.5e6/fps)],['172.8°',Math.round((172.8/360)*1e6/fps)],['144°',Math.round((144/360)*1e6/fps)],['90°',Math.round(.25e6/fps)],['45°',Math.round(.125e6/fps)],['360°',Math.round(1e6/fps-500)]];
+    b.innerHTML=`<div class="drow">${opts.map(([l,us])=>`<button class="opt" onclick="ctrl('shutter_us',${us});toggleDrawer('')">${l}</button>`).join('')}</div>`;
+  }else if(activeDrawer==='iso'){
+    t.textContent='ISO SENSITIVITY (1/3 STOP)';
+    const isos=[0,100,125,160,200,250,320,400,500,640,800,1000,1250,1600];
+    const cur=Math.round((state.analogue_gain||1)*100);
+    b.innerHTML=`<div class="drow">${isos.map(v=>`<button class="opt ${v&&Math.abs(cur-v)<12?'act':''}" onclick="ctrl('gain',${v?(v/100).toFixed(2):0});toggleDrawer('')">${v?v:'AUTO'}</button>`).join('')}</div>`;
+  }else if(activeDrawer==='wb'){
+    t.textContent='WHITE BALANCE (KELVIN)';
+    const ks=[2800,3200,4000,4500,5000,5600,6500];
+    b.innerHTML=`<div class="drow"><button class="opt ${!state.awb_locked?'act':''}" onclick="ctrl('wb_k',0);toggleDrawer('')">AUTO</button><button class="opt ${state.awb_locked?'act':''}" onclick="ctrl('awb_lock',state.awb_locked?0:1);toggleDrawer('')">LOCK</button>${ks.map(k=>`<button class="opt" onclick="ctrl('wb_k',${k});toggleDrawer('')">${k}K</button>`).join('')}</div>`;
+  }else if(activeDrawer==='lens'){
+    t.textContent='LENS METADATA & OPTICAL CORRECTION';
+    const lenses=[['16mm f/1.4','1.4'],['6mm f/1.2','1.2'],['35mm f/1.6','1.6'],['50mm f/1.4','1.4'],['Anamorphic 1.33x','2.0']];
+    const on=state.psf_intent!==false;
+    b.innerHTML=`<div class="drow">${lenses.map(([n,f])=>`<button class="opt ${state.lens===n?'act':''}" onclick="fetch('/control?lens=${encodeURIComponent(n)}&fstop=${f}',{method:'POST'}).then(()=>{poll();renderDrawer();})">${n}</button>`).join('')}</div>
+      <div class="drow" style="margin-top:8px">
+        <button class="opt ${on?'act':''}" onclick="ctrl('psf',${on?0:1});setTimeout(renderDrawer,250)">LENS CORRECTION: ${on?'ON':'OFF'}</button>
+        <span class="opt" style="opacity:.75;cursor:default">SENSOR: ${state.sensor_model||'Sony IMX477 (12.3MP)'}</span>
+      </div>
+      <div class="dnote">Applies calibrated distortion, shading &amp; optical sharpness in post (RAW untouched).</div>`;
+  }else if(activeDrawer==='codec'){
+    t.textContent='GVID RAW CODEC';
+    const cur=(state.codec||'an02').toLowerCase();
+    b.innerHTML=`<div class="drow">${[['AN02','an02'],['AN01','an01'],['BL01','bl01'],['VC-5','vc5']].map(([l,c])=>`<button class="opt ${cur===c?'act':''}" onclick="ctrl('codec','${c}');toggleDrawer('')">${l}</button>`).join('')}</div>`;
+  }else if(activeDrawer==='look'){
+    t.textContent='FILM SIMULATION PACKS (EMBEDDED IN .GVID · RAW UNTOUCHED)';
+    b.innerHTML=`<div class="drow" style="margin-bottom:8px"><button class="opt ${lookBypass?'act':''}" onclick="lookBypass=!lookBypass;applyLookCss();renderDrawer()">${lookBypass?'A/B: BYPASSED (TAP TO ENABLE)':'A/B: LUT ACTIVE (TAP TO BYPASS)'}</button></div>
+      <div class="drow">${PACKS.map(p=>`<button class="fcard ${!lookBypass&&lookId===p.id?'act':''}" onclick="setLook('${p.id}')"><span class="fbadge" style="background:${p.col};color:#000">${p.badge}</span><div style="font:700 12px var(--sans)">${p.name}</div><div style="font:600 9px var(--mono);color:var(--mut)">${p.sub}</div></button>`).join('')}</div>`;
+  }else if(activeDrawer==='guides'){
+    t.textContent='CINEMA ASPECT GUIDES & COMPOSITION';
+    const gs=['OPEN GATE','2.39:1','1.85:1','16:9','4:3','9:16','OFF'];
+    b.innerHTML=`<div class="drow">${gs.map(g=>`<button class="opt ${aspectGuide===g?'act':''}" onclick="aspectGuide='${g}';document.getElementById('aGuide').textContent='${g==='OFF'?'GUIDE':g}';drawGuides();renderDrawer()">${g}</button>`).join('')}</div>
+      <div class="drow" style="margin-top:8px">
+        <button class="opt ${showThirds?'act':''}" onclick="showThirds=!showThirds;drawGuides();renderDrawer()">3×3 THIRDS</button>
+        <button class="opt ${showCrosshair?'act':''}" onclick="showCrosshair=!showCrosshair;drawGuides();renderDrawer()">CROSSHAIR</button>
+      </div>`;
+  }else if(activeDrawer==='takes'){
+    t.textContent='RECORDED .GVID TAKES (TAP TO DOWNLOAD)';
+    b.innerHTML='<div id="takesBody" class="dnote">Loading…</div>';
+  }
 }
 async function loadTakes(){
   try{
     const r=await fetch('/takes'); const arr=await r.json();
-    const box=document.getElementById('takesList');
-    if(!arr.length){ box.textContent='No takes recorded yet.'; return; }
-    box.innerHTML=arr.map(t=>`<div class="row"><a href="/download/${encodeURIComponent(t.name)}" style="color:#60a5fa;text-decoration:none">${t.name}</a><span>${(t.bytes/1048576).toFixed(1)} MB</span></div>`).join('');
+    document.getElementById('rTakesCnt').textContent=arr.length;
+    const tb=document.getElementById('takesBody');
+    if(!tb) return;
+    tb.innerHTML=arr.length?arr.map(t=>`<div class="take-row"><a href="/download/${encodeURIComponent(t.name)}">${t.name}</a><span>${(t.bytes/1048576).toFixed(1)} MB</span></div>`).join(''):'<div class="dnote">No takes recorded yet.</div>';
   }catch(e){}
 }
-function drawHist(s){
-  const c=document.getElementById('hist'), ctx=c.getContext('2d');
-  ctx.clearRect(0,0,c.width,c.height);
-  if(scopeMode===1 && s.wf_avg){
-    document.getElementById('scopeLbl').textContent='Luma Waveform (Tap: Histogram)';
-    ctx.globalCompositeOperation='source-over';
-    ctx.strokeStyle='rgba(255,255,255,.15)';
-    [0.25,0.5,0.75].forEach(r=>{ ctx.beginPath(); ctx.moveTo(0,c.height*r); ctx.lineTo(c.width,c.height*r); ctx.stroke(); });
-    for(let i=0;i<32;i++){
-      const yMax=c.height*(1.0-(s.wf_max[i]/255.0));
-      const yMin=c.height*(1.0-(s.wf_min[i]/255.0));
-      const yAvg=c.height*(1.0-(s.wf_avg[i]/255.0));
-      ctx.fillStyle='rgba(34,197,94,.38)';
-      ctx.fillRect(i*8+1,yMax,6,Math.max(2,yMin-yMax));
-      ctx.fillStyle='#4ade80';
-      ctx.fillRect(i*8+1,yAvg-1,6,2);
+function drawGuides(){
+  const c=document.getElementById('guideCanvas');
+  c.width=window.innerWidth; c.height=window.innerHeight;
+  const ctx=c.getContext('2d'); ctx.clearRect(0,0,c.width,c.height);
+  const vw=vf.naturalWidth||4, vh=vf.naturalHeight||3, va=vw/vh, ca=c.width/c.height;
+  let fw=c.width, fh=c.height;
+  if(va>ca) fh=c.width/va; else fw=c.height*va;
+  const fx=(c.width-fw)/2, fy=(c.height-fh)/2;
+  const ratios={'2.39:1':2.39,'1.85:1':1.85,'16:9':16/9,'4:3':4/3,'9:16':9/16};
+  let gx=fx, gy=fy, gw=fw, gh=fh;
+  if(ratios[aspectGuide]){
+    const gr=ratios[aspectGuide];
+    if(gr>va){ gh=fw/gr; gy=fy+(fh-gh)/2; } else { gw=fh*gr; gx=fx+(fw-gw)/2; }
+    ctx.fillStyle='rgba(0,0,0,.55)';
+    ctx.fillRect(0,0,c.width,gy); ctx.fillRect(0,gy+gh,c.width,c.height-gy-gh);
+    ctx.fillRect(0,gy,gx,gh); ctx.fillRect(gx+gw,gy,c.width-gx-gw,gh);
+    ctx.strokeStyle='rgba(255,255,255,.55)'; ctx.lineWidth=1; ctx.strokeRect(gx,gy,gw,gh);
+  }
+  if(showThirds){
+    ctx.strokeStyle='rgba(255,255,255,.26)'; ctx.lineWidth=1; ctx.beginPath();
+    for(let i=1;i<=2;i++){
+      ctx.moveTo(gx+gw*i/3,gy); ctx.lineTo(gx+gw*i/3,gy+gh);
+      ctx.moveTo(gx,gy+gh*i/3); ctx.lineTo(gx+gw,gy+gh*i/3);
     }
+    ctx.stroke();
+  }
+  if(showCrosshair){
+    const mx=gx+gw/2, my=gy+gh/2;
+    ctx.strokeStyle='rgba(255,255,255,.55)'; ctx.lineWidth=1.2; ctx.beginPath();
+    ctx.moveTo(mx-11,my); ctx.lineTo(mx+11,my); ctx.moveTo(mx,my-11); ctx.lineTo(mx,my+11); ctx.stroke();
+  }
+}
+window.addEventListener('resize',drawGuides);
+function drawGraticule(w,h){
+  [[.05,'rgba(239,68,68,.45)'],[.25,'rgba(255,255,255,.14)'],[.5,'rgba(255,255,255,.22)'],[.75,'rgba(255,255,255,.14)'],[.95,'rgba(34,211,238,.32)']].forEach(([f,col])=>{
+    sctx.strokeStyle=col; sctx.lineWidth=f===.5?.9:.6;
+    sctx.beginPath(); sctx.moveTo(0,h*f); sctx.lineTo(w,h*f); sctx.stroke();
+  });
+}
+function updateClipBadges(avg,clipPct,crushPct){
+  document.getElementById('scAvg').textContent=`AVG ${Math.round(avg)}%`;
+  const el=document.getElementById('scClip');
+  if(clipPct>0.2){ el.textContent=`CLIP ${clipPct.toFixed(1)}%`; el.style.color='#ef4444'; }
+  else if(crushPct>1.5){ el.textContent=`BLK ${crushPct.toFixed(1)}%`; el.style.color='#22d3ee'; }
+  else { el.textContent='OK'; el.style.color='#22c55e'; }
+}
+function renderScope(){
+  const W=sc.width, H=sc.height;
+  sctx.clearRect(0,0,W,H);
+  if(scopeMode===0){
+    // Zero-cost 2D Smooth Luma + RGB Histogram from /status JSON
+    drawGraticule(W,H);
+    const hr=state.hist_r, hg=state.hist_g, hb=state.hist_b;
+    if(!hr||hr.length!==32) return;
+    let tot=1,cr=0,cl=0,wt=0;
+    const ly=new Array(32);
+    for(let i=0;i<32;i++){
+      const s=hr[i]+hg[i]+hb[i]; tot+=s; wt+=i*s;
+      if(i===0) cr=s; if(i===31) cl=s;
+      ly[i]=(hr[i]*3+hg[i]*6+hb[i])/10;
+    }
+    updateClipBadges((wt/tot/31)*100,cl*100/tot,cr*100/tot);
+    const mx=Math.max(1,...hr,...hg,...hb,...ly);
+    const drawCurve=(arr,fill,stroke)=>{
+      sctx.beginPath(); sctx.moveTo(0,H);
+      for(let i=0;i<32;i++){
+        const x=(i+.5)/32*W, y=H-(arr[i]/mx)*(H-4);
+        if(i===0) sctx.lineTo(x,y);
+        else { const px=(i-.5)/32*W, py=H-(arr[i-1]/mx)*(H-4); sctx.quadraticCurveTo(px,py,(px+x)/2,(py+y)/2); }
+      }
+      sctx.lineTo(W,H); sctx.closePath();
+      if(fill){ sctx.fillStyle=fill; sctx.fill(); }
+      if(stroke){ sctx.strokeStyle=stroke; sctx.lineWidth=1.3; sctx.stroke(); }
+    };
+    drawCurve(ly,'rgba(255,255,255,.22)',null);
+    drawCurve(hr,'rgba(239,68,68,.18)','rgba(255,80,74,.95)');
+    drawCurve(hg,'rgba(34,197,94,.18)','rgba(72,235,115,.95)');
+    drawCurve(hb,'rgba(59,130,246,.18)','rgba(82,158,255,.95)');
     return;
   }
-  document.getElementById('scopeLbl').textContent='RGB Histogram (Tap: Waveform)';
-  if(!s.hist_g) return;
-  const mx=Math.max(1,...s.hist_r,...s.hist_g,...s.hist_b);
-  ctx.globalCompositeOperation='screen';
-  [['hist_r','#ef4444'],['hist_g','#22c55e'],['hist_b','#3b82f6']].forEach(([k,col])=>{
-    ctx.fillStyle=col;
-    s[k].forEach((v,i)=>{
-      const h=Math.min(c.height,(v/mx)*c.height);
-      ctx.fillRect(i*8,c.height-h,7,h);
+  // Pixel-density scopes (HIST / WAVE / PARADE / VEC) computed locally from live <img>
+  try{ octx.drawImage(vf,0,0,off.width,off.height); }catch(e){ return; }
+  const px=octx.getImageData(0,0,off.width,off.height).data;
+  const sw=off.width, sh=off.height, n=sw*sh;
+  let sumY=0,cl=0,cr=0;
+  for(let i=0;i<px.length;i+=4){
+    const r=px[i],g=px[i+1],b=px[i+2];
+    sumY+=(54*r+183*g+19*b)>>8;
+    if(r>=250||g>=250||b>=250) cl++;
+    if(r<=5&&g<=5&&b<=5) cr++;
+  }
+  updateClipBadges(sumY/n/255*100,cl*100/n,cr*100/n);
+  const img=sctx.createImageData(W,H), out=img.data;
+  if(scopeMode===1){
+    const hr=new Float32Array(W),hg=new Float32Array(W),hb=new Float32Array(W),hy=new Float32Array(W);
+    for(let i=0;i<px.length;i+=4){
+      const r=px[i],g=px[i+1],b=px[i+2],y=(54*r+183*g+19*b)>>8;
+      hr[(r*(W-1)/255)|0]++; hg[(g*(W-1)/255)|0]++; hb[(b*(W-1)/255)|0]++; hy[(y*(W-1)/255)|0]++;
+    }
+    let pk=1; for(let i=4;i<W-4;i++) pk=Math.max(pk,hr[i],hg[i],hb[i],hy[i]); pk*=1.1;
+    for(let x=0;x<W;x++){
+      const tr=H-1-Math.min(H-2,(hr[x]/pk*(H-4))|0), tg=H-1-Math.min(H-2,(hg[x]/pk*(H-4))|0), tb=H-1-Math.min(H-2,(hb[x]/pk*(H-4))|0), ty=H-1-Math.min(H-2,(hy[x]/pk*(H-4))|0);
+      for(let y=0;y<H;y++){
+        let rf=0,gf=0,bf=0;
+        if(y>=ty){rf+=.22;gf+=.22;bf+=.22;}
+        if(y>=tr){rf=Math.min(1,rf+(y<=tr+1?.98:.68));}
+        if(y>=tg){gf=Math.min(1,gf+(y<=tg+1?.98:.68));}
+        if(y>=tb){bf=Math.min(1,bf+(y<=tb+1?1:.72));}
+        const oi=(y*W+x)*4; out[oi]=rf*255; out[oi+1]=gf*255; out[oi+2]=bf*255; out[oi+3]=Math.max(rf,gf,bf)>0?255:0;
+      }
+    }
+    sctx.putImageData(img,0,0); drawGraticule(W,H);
+  }else if(scopeMode===2){
+    const acc=new Float32Array(W*H);
+    for(let sy=0;sy<sh;sy++) for(let sx=0;sx<sw;sx++){
+      const i=(sy*sw+sx)*4, y=(54*px[i]+183*px[i+1]+19*px[i+2])>>8;
+      const ox=(sx*W/sw)|0, oy=H-1-((y*(H-1)/255)|0);
+      acc[oy*W+ox]++;
+    }
+    const den=Math.log(17);
+    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+      const d=acc[y*W+x]+(acc[Math.max(0,y-1)*W+x]+acc[Math.min(H-1,y+1)*W+x])*.28;
+      if(d<.05) continue;
+      const nm=Math.min(1,Math.log(1+d*2.4)/den), core=nm>.5?Math.pow((nm-.5)/.5,1.3):0, it=Math.pow(nm,.78);
+      const bR=y<=5?1:(y<=13?1:.14), bG=y<=5?.22:(y<=13?.82:.96), bB=y<=5?.18:(y<=13?.16:.52);
+      const oi=(y*W+x)*4;
+      out[oi]=Math.min(255,(bR*it+(1-bR)*core*.9)*255); out[oi+1]=Math.min(255,(bG*it+(1-bG)*core*.9)*255); out[oi+2]=Math.min(255,(bB*it+(1-bB)*core*.9)*255); out[oi+3]=255;
+    }
+    sctx.putImageData(img,0,0); drawGraticule(W,H);
+  }else if(scopeMode===3){
+    const pw=78, gap=3;
+    const aR=new Float32Array(pw*H),aG=new Float32Array(pw*H),aB=new Float32Array(pw*H);
+    for(let sy=0;sy<sh;sy++) for(let sx=0;sx<sw;sx++){
+      const i=(sy*sw+sx)*4, cx=(sx*pw/sw)|0;
+      aR[(H-1-((px[i]*(H-1)/255)|0))*pw+cx]++;
+      aG[(H-1-((px[i+1]*(H-1)/255)|0))*pw+cx]++;
+      aB[(H-1-((px[i+2]*(H-1)/255)|0))*pw+cx]++;
+    }
+    const den=Math.log(22);
+    [[aR,0,1,.16,.16],[aG,pw+gap,.14,.98,.38],[aB,(pw+gap)*2,.18,.54,1]].forEach(([a,xo,bR,bG,bB])=>{
+      for(let y=0;y<H;y++) for(let x=0;x<pw;x++){
+        const d=a[y*pw+x]+(a[Math.max(0,y-1)*pw+x]+a[Math.min(H-1,y+1)*pw+x])*.28;
+        if(d<.05) continue;
+        const nm=Math.min(1,Math.log(1+d*2.1)/den), core=nm>.52?Math.pow((nm-.52)/.48,1.35):0, it=Math.pow(nm,.78);
+        const oi=(y*W+xo+x)*4;
+        out[oi]=Math.min(255,(bR*it+(1-bR)*core*.88)*255); out[oi+1]=Math.min(255,(bG*it+(1-bG)*core*.88)*255); out[oi+2]=Math.min(255,(bB*it+(1-bB)*core*.88)*255); out[oi+3]=255;
+      }
     });
-  });
+    sctx.putImageData(img,0,0); drawGraticule(W,H);
+    sctx.strokeStyle='rgba(255,255,255,.18)'; sctx.beginPath(); sctx.moveTo(pw+1,0); sctx.lineTo(pw+1,H); sctx.moveTo(pw*2+4,0); sctx.lineTo(pw*2+4,H); sctx.stroke();
+  }else if(scopeMode===4){
+    const cx=W/2, cy=H/2, rad=H*.45, acc=new Float32Array(W*H), rS=new Float32Array(W*H), gS=new Float32Array(W*H), bS=new Float32Array(W*H);
+    for(let i=0;i<px.length;i+=4){
+      const r=px[i]/255,g=px[i+1]/255,b=px[i+2]/255;
+      const cb=-.1146*r-.3854*g+.5*b, cr=.5*r-.4542*g-.0458*b;
+      const x=Math.round(cx+cb*2*rad), y=Math.round(cy-cr*2*rad);
+      if(x>0&&x<W-1&&y>0&&y<H-1){ const k=y*W+x; acc[k]++; rS[k]+=r; gS[k]+=g; bS[k]+=b; }
+    }
+    const den=Math.log(26);
+    for(let k=0;k<W*H;k++){
+      const d=acc[k]; if(!d) continue;
+      const nm=Math.min(1,Math.log(1+d*2.2)/den), m=Math.max(.05,rS[k]/d,gS[k]/d,bS[k]/d);
+      const oi=k*4; out[oi]=Math.min(255,(rS[k]/d/m)*(.5+.5*nm)*255); out[oi+1]=Math.min(255,(gS[k]/d/m)*(.5+.5*nm)*255); out[oi+2]=Math.min(255,(bS[k]/d/m)*(.5+.5*nm)*255); out[oi+3]=255;
+    }
+    sctx.putImageData(img,0,0);
+    sctx.strokeStyle='rgba(255,255,255,.22)'; sctx.beginPath(); sctx.arc(cx,cy,rad,0,Math.PI*2); sctx.stroke();
+    sctx.strokeStyle='rgba(249,115,22,.6)'; sctx.beginPath(); sctx.moveTo(cx,cy); sctx.lineTo(cx+Math.cos(123*Math.PI/180)*rad,cy-Math.sin(123*Math.PI/180)*rad); sctx.stroke();
+  }
 }
 async function poll(){
   try{
     const r=await fetch('/status'); state=await r.json();
-    const rb=document.getElementById('recBadge'), btn=document.getElementById('recBtn');
-    if(state.recording){
-      rb.textContent='● REC'; rb.className='badge rec';
-      btn.textContent='■ STOP RECORDING'; btn.className='recbtn active';
-    }else{
-      rb.textContent='STANDBY'; rb.className='badge';
-      btn.textContent='● START RECORDING'; btn.className='recbtn';
-    }
-    document.getElementById('resBadge').textContent=`${state.width}x${state.height} ${state.sample_bits}b @ ${state.fps}fps`;
-    document.getElementById('codecBadge').textContent=state.codec;
-    const sh=state.exposure_us>0?`1/${Math.max(1,Math.round(1e6/state.exposure_us))}s`:'--';
-    document.getElementById('expBadge').textContent=`${sh} · ${state.analogue_gain.toFixed(1)}x (ISO ${Math.round(state.analogue_gain*100)})`;
-    document.getElementById('wbBadge').textContent=`${state.colour_temperature_k}K`;
-    const gb=(state.disk_free_bytes/1073741824).toFixed(1);
-    document.getElementById('diskBadge').textContent=`SSD ${gb} GB (~${state.est_minutes_remaining.toFixed(0)}m)`;
-    document.getElementById('frmTxt').textContent=`${state.recorded_frames} / ${state.overruns}`;
-    document.getElementById('clipName').textContent=state.current_clip||'ready';
-    document.getElementById('btnZoom').className=state.focus_zoom?'on':'';
-    document.getElementById('zoomBadge').style.display=state.focus_zoom?'inline-block':'none';
-    document.getElementById('btnPeak').className=state.peaking?'on':'';
-    document.getElementById('btnFc').className=state.false_color?'on':'';
-    const vm=(state.view_mode||'filmic').toUpperCase();
-    document.getElementById('btnView').textContent=vm;
-    document.getElementById('btnView').className=(vm!=='REC709')?'on':'';
-    document.getElementById('btnZebra').className=state.zebras?'on':'';
-    document.getElementById('btnAwb').className=state.awb_locked?'on':'';
-    document.getElementById('btnEttr').className=state.ettr?'on':'';
-    if(!state.recording && document.activeElement!==document.getElementById('selCodec'))
-      document.getElementById('selCodec').value=state.codec.toLowerCase();
-    const f=state.focus_score||0; if(f>peakFocus) peakFocus=f;
-    document.getElementById('fCur').textContent=f.toFixed(1);
-    document.getElementById('fPeak').textContent=peakFocus.toFixed(1);
-    const scale=Math.max(40,peakFocus*1.15);
-    document.getElementById('fBar').style.width=`${Math.min(100,(f/scale)*100)}%`;
-    document.getElementById('fMark').style.left=`${Math.min(99,(peakFocus/scale)*100)}%`;
+    document.getElementById('tally').classList.toggle('on',!!state.recording);
+    document.getElementById('recBtn').classList.toggle('rec',!!state.recording);
+    document.getElementById('vRes').textContent=`${state.width}×${state.height}`;
+    document.getElementById('vFps').textContent=state.fps||24;
+    const sh=state.exposure_us>0?`1/${Math.max(1,Math.round(1e6/state.exposure_us))}s`:'AUTO';
+    document.getElementById('vShut').textContent=sh;
+    document.getElementById('vIso').textContent=Math.round((state.analogue_gain||1)*100);
+    document.getElementById('vWb').textContent=`${state.colour_temperature_k||5000}K`;
+    document.getElementById('vLens').textContent=state.lens||'16mm f/1.4';
+    document.getElementById('vCodec').textContent=state.codec||'AN02';
+    const f=state.recorded_frames||0, fps=state.fps||24;
+    const hh=String(Math.floor(f/(fps*3600))).padStart(2,'0'), mm=String(Math.floor(f/(fps*60))%60).padStart(2,'0'), ss=String(Math.floor(f/fps)%60).padStart(2,'0'), ff=String(f%fps).padStart(2,'0');
+    const tc=document.getElementById('vTc'); tc.textContent=`${hh}:${mm}:${ss}:${ff}`; tc.classList.toggle('rec',!!state.recording);
+    const gb=((state.disk_free_bytes||0)/1073741824).toFixed(1), mins=Math.round(state.est_minutes_remaining||0);
+    document.getElementById('vSsd').innerHTML=`${gb} GB<br>~${mins}m`;
+    document.getElementById('rZoom').classList.toggle('act',!!state.focus_zoom);
+    document.getElementById('zoomBadge').style.display=state.focus_zoom?'block':'none';
+    document.getElementById('aPeak').classList.toggle('act',!!state.peaking);
+    document.getElementById('aFalse').classList.toggle('act',!!state.false_color);
+    document.getElementById('aZebra').classList.toggle('act',!!state.zebras);
+    document.getElementById('aEttr').classList.toggle('act',!!state.ettr);
+    if(state.ettr_hint && state.ettr_hint!==lastEttrHint){ lastEttrHint=state.ettr_hint; showToast(state.ettr_hint); }
     if(state.focus_zones && state.focus_zones.length===5){
-      const z=state.focus_zones, cmax=Math.max(0.5,z[0],z[1],z[3],z[4]);
-      const bal=Math.round((state.focus_balance||0)*100);
-      const balEl=document.getElementById('fBal');
-      balEl.textContent=`${bal}% (${bal>=72?'SQUARED':'TILT / EDGE SOFT'})`;
-      balEl.style.color=bal>=72?'#10b981':'#f59e0b';
+      const z=state.focus_zones, cm=Math.max(.5,z[0],z[1],z[3],z[4]);
       for(let i=0;i<5;i++){
         document.getElementById('zv'+i).textContent=z[i].toFixed(1);
-        const ok=(i===2)||(z[i]>=0.72*cmax);
-        document.getElementById('zb'+i).style.borderColor=ok?'#10b981':'#f59e0b';
+        document.getElementById('zb'+i).style.borderColor=(i===2||z[i]>=.72*cm)?'#22c55e':'#f97316';
       }
     }
-    drawHist(state);
+    if(scopeMode===0) renderScope();
   }catch(e){}
 }
-setInterval(poll,350); poll();
-const vfEl=document.getElementById('vf');
-function reconnectStream(){ vfEl.src='/stream.mjpg?t='+Date.now(); }
-vfEl.addEventListener('error',()=>setTimeout(reconnectStream,600));
+setInterval(poll,320); setInterval(()=>{ if(scopeMode>0) renderScope(); },110);
+poll(); loadTakes(); setTimeout(drawGuides,300);
+vf.addEventListener('load',drawGuides);
+let lastTap=0;
+document.getElementById('stage').addEventListener('click',()=>{
+  const now=Date.now();
+  if(now-lastTap<300){ ctrl('zoom',state.focus_zoom?0:1); }
+  else if(activeDrawer){ toggleDrawer(''); }
+  lastTap=now;
+});
+document.addEventListener('keydown',e=>{
+  if(e.code==='Space'){ e.preventDefault(); toggleRec(); }
+  else if(e.key==='z'||e.key==='Z') ctrl('zoom',state.focus_zoom?0:1);
+  else if(e.key==='l'||e.key==='L'){ lookBypass=!lookBypass; applyLookCss(); showToast(lookBypass?'LUT BYPASSED':'LUT ACTIVE'); }
+  else if(e.key==='h'||e.key==='H') toggleHud();
+  else if(e.key==='Escape'&&activeDrawer) toggleDrawer('');
+});
+function reconnectStream(){ vf.src='/stream.mjpg?t='+Date.now(); }
+vf.addEventListener('error',()=>setTimeout(reconnectStream,600));
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden) reconnectStream(); });
 </script></body></html>)HTML";
 
