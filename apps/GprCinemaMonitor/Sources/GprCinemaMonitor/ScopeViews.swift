@@ -501,11 +501,15 @@ struct ScopeCanvasView: View {
                 if mode == .simpleHist, let s = status,
                    let hr = s.histR, let hg = s.histG, let hb = s.histB, hr.count == 32 {
                     let luma = (0..<32).map { i in (hr[i] * 3 + hg[i] * 6 + hb[i]) / 10 }
-                    let maxV = max(1, max((hr + hg + hb).max() ?? 1, luma.max() ?? 1))
+                    let maxV = CGFloat(max(1, max((hr + hg + hb).max() ?? 1, luma.max() ?? 1)))
+                    let usableH = h - 4
 
-                    let lumaPts = (0..<32).map { i in
-                        CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
-                                y: h - (CGFloat(luma[i]) / CGFloat(maxV)) * (h - 4))
+                    var lumaPts: [CGPoint] = []
+                    lumaPts.reserveCapacity(32)
+                    for i in 0..<32 {
+                        let px = leftPad + (CGFloat(i) + 0.5) / 32.0 * w
+                        let py = h - (CGFloat(luma[i]) / maxV) * usableH
+                        lumaPts.append(CGPoint(x: px, y: py))
                     }
                     let lumaFill = smoothCurvePath(points: lumaPts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
                     ctx.fill(lumaFill, with: .color(Color.white.opacity(0.24)))
@@ -516,9 +520,12 @@ struct ScopeCanvasView: View {
                         (hb, Color(red: 0.32, green: 0.62, blue: 1.0)),
                     ]
                     for (bins, col) in channels {
-                        let pts = (0..<32).map { i in
-                            CGPoint(x: leftPad + (CGFloat(i) + 0.5) / 32.0 * w,
-                                    y: h - (CGFloat(bins[i]) / CGFloat(maxV)) * (h - 4))
+                        var pts: [CGPoint] = []
+                        pts.reserveCapacity(32)
+                        for i in 0..<32 {
+                            let px = leftPad + (CGFloat(i) + 0.5) / 32.0 * w
+                            let py = h - (CGFloat(bins[i]) / maxV) * usableH
+                            pts.append(CGPoint(x: px, y: py))
                         }
                         let fill = smoothCurvePath(points: pts, closeAtBottom: h, leftX: leftPad, rightX: size.width)
                         let stroke = smoothCurvePath(points: pts, closeAtBottom: nil, leftX: leftPad, rightX: size.width)
