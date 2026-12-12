@@ -69,7 +69,7 @@ run_cmd() {
 if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
   run_cmd sudo apt-get update
   run_cmd sudo apt-get install -y \
-    libcamera-dev pkg-config cmake g++ zlib1g-dev \
+    libcamera-dev libturbojpeg0-dev avahi-daemon pkg-config cmake g++ zlib1g-dev \
     ffmpeg python3 python3-numpy python3-tifffile alsa-utils
 fi
 
@@ -137,8 +137,22 @@ WantedBy=multi-user.target
 EOF
     sudo systemctl daemon-reload
     sudo systemctl enable --now gpr-cam-live.service
+    if [[ -d /etc/avahi/services ]]; then
+      sudo tee /etc/avahi/services/gpr-cinema.service >/dev/null <<EOF
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">GPR Cinema (%h)</name>
+  <service>
+    <type>_gprcam._tcp</type>
+    <port>${PORT}</port>
+  </service>
+</service-group>
+EOF
+      sudo systemctl restart avahi-daemon || true
+    fi
   else
-    echo "[dry-run] write and enable /etc/systemd/system/gpr-cam-live.service"
+    echo "[dry-run] write and enable /etc/systemd/system/gpr-cam-live.service and /etc/avahi/services/gpr-cinema.service"
   fi
 fi
 
