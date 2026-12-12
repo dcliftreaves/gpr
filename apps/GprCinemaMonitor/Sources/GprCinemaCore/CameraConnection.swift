@@ -13,11 +13,21 @@ public final class CameraConnection: NSObject, ObservableObject {
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var status: CameraStatus?
     @Published public private(set) var latestFrame: CGImage?
+    @Published public private(set) var displayFrame: CGImage?
+    @Published public var filmPacks: [FilmLook] = FilmLookEngine.builtInPacks
+    @Published public var selectedLook: FilmLook = FilmLookEngine.builtInPacks[0] {
+        didSet {
+            if let raw = latestFrame {
+                displayFrame = lookEngine.apply(selectedLook, to: raw)
+            }
+        }
+    }
     @Published public private(set) var takes: [RecordedTake] = []
     @Published public private(set) var discoveredHosts: [String] = []
-    @Published public private(set) var lastError: String?
+    @Published public var lastError: String?
     @Published public var peakFocus: Double = 0.1
 
+    private let lookEngine = FilmLookEngine()
     private var pollTask: Task<Void, Never>?
     private var mjpegDelegate: MjpegStreamClient?
     private var browser: NWBrowser?
@@ -44,8 +54,10 @@ public final class CameraConnection: NSObject, ObservableObject {
             guard let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
             Task { @MainActor [weak self] in
-                self?.latestFrame = cg
-                self?.isConnected = true
+                guard let self else { return }
+                self.latestFrame = cg
+                self.displayFrame = self.lookEngine.apply(self.selectedLook, to: cg)
+                self.isConnected = true
             }
         }
         self.mjpegDelegate = client
@@ -66,6 +78,21 @@ public final class CameraConnection: NSObject, ObservableObject {
         mjpegDelegate?.stop()
         mjpegDelegate = nil
         isConnected = false
+    }
+
+    public func importCubeLUT(from url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let fallbackName = url.deletingPathExtension().lastPathComponent
+            let look = try CubeLutParser.parse(text, name: fallbackName)
+            filmPacks.append(look)
+            selectedLook = look
+            lastError = nil
+        } catch {
+            lastError = "LUT import failed: \(error.localizedDescription)"
+        }
     }
 
     public func refreshStatus() async {
