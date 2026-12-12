@@ -678,7 +678,12 @@ static void tje_append_vec(void *ctx, void *data, int size) {
 /* Self-contained dark-mode Cinema Monitor HUD (HTML5 + Canvas Histogram + Focus Peak Hold). */
 static const char kMonitorHtml[] = R"HTML(<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="GPR Cinema">
+<meta name="theme-color" content="#0b0c0e">
+<link rel="manifest" href="/manifest.json">
 <title>GPR Cinema Monitor — Pi HQ RAW</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace}
@@ -745,13 +750,14 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
       <div class="row" style="margin-top:4px"><span class="lbl">4-Corner Tilt Balance</span><span id="fBal" class="lbl">--</span></div>
     </div>
     <div>
-      <div class="row"><span class="lbl">RGB Parade / Histogram</span><span id="clipName" class="lbl">--</span></div>
-      <canvas id="hist" width="256" height="68" style="margin-top:4px"></canvas>
+      <div class="row"><span id="scopeLbl" class="lbl" style="cursor:pointer" onclick="scopeMode=(scopeMode+1)%2">RGB Histogram (Tap: Waveform)</span><span id="clipName" class="lbl">--</span></div>
+      <canvas id="hist" width="256" height="68" style="margin-top:4px;cursor:pointer" onclick="scopeMode=(scopeMode+1)%2"></canvas>
     </div>
     <div class="row">
       <button id="btnZoom" onclick="ctrl('zoom',state.focus_zoom?0:1)">1:1 ZOOM</button>
       <button id="btnZones" onclick="toggleZones()">5-ZONE</button>
       <button id="btnPeak" onclick="ctrl('peaking',state.peaking?0:1)">PEAKING</button>
+      <button id="btnFc" onclick="ctrl('false_color',state.false_color?0:1)">FALSE COL</button>
       <button id="btnZebra" onclick="ctrl('zebras',state.zebras?0:1)">ZEBRAS</button>
       <button id="btnAwb" onclick="ctrl('awb_lock',state.awb_locked?0:1)">AWB LOCK</button>
       <button id="btnEttr" onclick="ctrl('ettr',state.ettr?0:1)">ETTR</button>
@@ -793,7 +799,7 @@ canvas{width:100%;height:68px;background:#0e1013;border-radius:5px;border:1px so
   </div>
 </main>
 <script>
-let state={}, peakFocus=0.1, showZones=false;
+let state={}, peakFocus=0.1, showZones=false, scopeMode=0;
 function toggleZones(){
   showZones=!showZones;
   document.getElementById('zoneGrid').style.display=showZones?'block':'none';
@@ -827,6 +833,23 @@ async function loadTakes(){
 function drawHist(s){
   const c=document.getElementById('hist'), ctx=c.getContext('2d');
   ctx.clearRect(0,0,c.width,c.height);
+  if(scopeMode===1 && s.wf_avg){
+    document.getElementById('scopeLbl').textContent='Luma Waveform (Tap: Histogram)';
+    ctx.globalCompositeOperation='source-over';
+    ctx.strokeStyle='rgba(255,255,255,.15)';
+    [0.25,0.5,0.75].forEach(r=>{ ctx.beginPath(); ctx.moveTo(0,c.height*r); ctx.lineTo(c.width,c.height*r); ctx.stroke(); });
+    for(let i=0;i<32;i++){
+      const yMax=c.height*(1.0-(s.wf_max[i]/255.0));
+      const yMin=c.height*(1.0-(s.wf_min[i]/255.0));
+      const yAvg=c.height*(1.0-(s.wf_avg[i]/255.0));
+      ctx.fillStyle='rgba(34,197,94,.38)';
+      ctx.fillRect(i*8+1,yMax,6,Math.max(2,yMin-yMax));
+      ctx.fillStyle='#4ade80';
+      ctx.fillRect(i*8+1,yAvg-1,6,2);
+    }
+    return;
+  }
+  document.getElementById('scopeLbl').textContent='RGB Histogram (Tap: Waveform)';
   if(!s.hist_g) return;
   const mx=Math.max(1,...s.hist_r,...s.hist_g,...s.hist_b);
   ctx.globalCompositeOperation='screen';
@@ -861,6 +884,7 @@ async function poll(){
     document.getElementById('btnZoom').className=state.focus_zoom?'on':'';
     document.getElementById('zoomBadge').style.display=state.focus_zoom?'inline-block':'none';
     document.getElementById('btnPeak').className=state.peaking?'on':'';
+    document.getElementById('btnFc').className=state.false_color?'on':'';
     document.getElementById('btnZebra').className=state.zebras?'on':'';
     document.getElementById('btnAwb').className=state.awb_locked?'on':'';
     document.getElementById('btnEttr').className=state.ettr?'on':'';
@@ -907,12 +931,14 @@ struct MonitorState {
     std::vector<uint8_t> latest_jpeg;
     uint64_t jpeg_seq = 0;
     uint32_t hist_r[32]{}, hist_g[32]{}, hist_b[32]{};
+    uint8_t wf_min[32]{}, wf_avg[32]{}, wf_max[32]{};
     float focus_score = 0.0f;
     float focus_zones[5]{}; /* 0=TL, 1=TR, 2=Center, 3=BL, 4=BR */
     float focus_balance = 0.0f;
 
     std::atomic<bool> focus_zoom{false};
     std::atomic<bool> peaking{true};
+    std::atomic<bool> false_color{false};
     std::atomic<bool> zebras{false};
     std::atomic<bool> awb_locked{false};
     std::atomic<bool> ettr_highlight_safe{false};
@@ -988,8 +1014,9 @@ static void encode_viewfinder_worker(MonitorState *mon) {
             }
         }
 
-        /* Compute Sobel focus sharpness in center 50% ROI + 5 alignment zones (TL, TR, C, BL, BR) + peaking/zebras. */
+        /* Compute Sobel focus sharpness in center 50% ROI + 5 alignment zones + 32-col luma waveform + overlays. */
         bool do_peak = mon->peaking.load();
+        bool do_fc = mon->false_color.load();
         bool do_zebra = mon->zebras.load();
         uint64_t grad_sum = 0, grad_cnt = 0;
         uint32_t x0 = w / 4, x1 = (w * 3) / 4, y0 = h / 4, y1 = (h * 3) / 4;
@@ -1000,6 +1027,9 @@ static void encode_viewfinder_worker(MonitorState *mon) {
         const uint32_t zyB0 = (h * 68U) / 100U, zyB1 = (h * 94U) / 100U;
         const uint32_t zyC0 = (h * 35U) / 100U, zyC1 = (h * 65U) / 100U;
         uint64_t z_sum[5]{}, z_cnt[5]{};
+        uint8_t wf_lo[32], wf_hi[32]{};
+        uint64_t wf_sum[32]{}, wf_cnt[32]{};
+        std::memset(wf_lo, 255, sizeof(wf_lo));
 
         for (uint32_t y = 1; y + 1 < h; ++y) {
             const uint8_t *lm1 = luma.data() + (size_t)(y - 1) * w;
@@ -1010,6 +1040,15 @@ static void encode_viewfinder_worker(MonitorState *mon) {
             const bool in_yB = (y >= zyB0 && y < zyB1);
             const bool in_yC = (y >= zyC0 && y < zyC1);
             for (uint32_t x = 1; x + 1 < w; ++x) {
+                uint8_t lv = l0[x];
+                if ((y & 3U) == 0U && (x & 1U) == 0U) {
+                    uint32_t bin = (x * 32U) / std::max(1U, w);
+                    if (bin > 31U) bin = 31U;
+                    if (lv < wf_lo[bin]) wf_lo[bin] = lv;
+                    if (lv > wf_hi[bin]) wf_hi[bin] = lv;
+                    wf_sum[bin] += lv;
+                    wf_cnt[bin]++;
+                }
                 int gx = (int)lm1[x + 1] + 2 * (int)l0[x + 1] + (int)lp1[x + 1]
                        - (int)lm1[x - 1] - 2 * (int)l0[x - 1] - (int)lp1[x - 1];
                 int gy = (int)lp1[x - 1] + 2 * (int)lp1[x] + (int)lp1[x + 1]
@@ -1028,7 +1067,16 @@ static void encode_viewfinder_worker(MonitorState *mon) {
                     if (x >= zxL0 && x < zxL1) { z_sum[3] += (uint64_t)mag; z_cnt[3]++; }
                     else if (x >= zxR0 && x < zxR1) { z_sum[4] += (uint64_t)mag; z_cnt[4]++; }
                 }
-                if (do_zebra && (dst[x * 3] >= 245 || dst[x * 3 + 1] >= 245 || dst[x * 3 + 2] >= 245)) {
+                if (do_fc) {
+                    /* ARRI / SmallHD style IRE False Color exposure map */
+                    if (lv <= 10) { dst[x * 3] = 148; dst[x * 3 + 1] = 0; dst[x * 3 + 2] = 211; }
+                    else if (lv <= 30) { dst[x * 3] = 30; dst[x * 3 + 1] = 90; dst[x * 3 + 2] = 240; }
+                    else if (lv >= 102 && lv <= 122) { dst[x * 3] = 34; dst[x * 3 + 1] = 197; dst[x * 3 + 2] = 94; }
+                    else if (lv >= 133 && lv <= 156) { dst[x * 3] = 244; dst[x * 3 + 1] = 114; dst[x * 3 + 2] = 182; }
+                    else if (lv >= 217 && lv <= 244) { dst[x * 3] = 250; dst[x * 3 + 1] = 204; dst[x * 3 + 2] = 21; }
+                    else if (lv >= 245) { dst[x * 3] = 239; dst[x * 3 + 1] = 35; dst[x * 3 + 2] = 35; }
+                    else { dst[x * 3] = lv; dst[x * 3 + 1] = lv; dst[x * 3 + 2] = lv; }
+                } else if (do_zebra && (dst[x * 3] >= 245 || dst[x * 3 + 1] >= 245 || dst[x * 3 + 2] >= 245)) {
                     if (((x + y) & 7U) < 4U) {
                         dst[x * 3 + 0] = 255; dst[x * 3 + 1] = 32; dst[x * 3 + 2] = 32;
                     }
@@ -1058,6 +1106,11 @@ static void encode_viewfinder_worker(MonitorState *mon) {
             std::memcpy(mon->hist_r, hr, sizeof(hr));
             std::memcpy(mon->hist_g, hg, sizeof(hg));
             std::memcpy(mon->hist_b, hb, sizeof(hb));
+            for (int b = 0; b < 32; ++b) {
+                mon->wf_min[b] = wf_cnt[b] ? wf_lo[b] : 0;
+                mon->wf_max[b] = wf_cnt[b] ? wf_hi[b] : 0;
+                mon->wf_avg[b] = wf_cnt[b] ? (uint8_t)(wf_sum[b] / wf_cnt[b]) : 0;
+            }
             mon->jpeg_cv.notify_all();
         }
     }
@@ -1656,6 +1709,18 @@ int main(int argc, char **argv) {
                                     "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", blen);
                                 send_all(cfd, hdr, (size_t)hlen);
                                 send_all(cfd, kMonitorHtml, blen);
+                            } else if (uri.rfind("/manifest.json", 0) == 0) {
+                                const char *mf =
+                                    "{\"name\":\"GPR Cinema Monitor\",\"short_name\":\"GPR Cinema\","
+                                    "\"display\":\"standalone\",\"orientation\":\"landscape\","
+                                    "\"background_color\":\"#0b0c0e\",\"theme_color\":\"#0b0c0e\",\"start_url\":\"/\"}";
+                                char hdr[256];
+                                size_t blen = std::strlen(mf);
+                                int hlen = std::snprintf(hdr, sizeof(hdr),
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json\r\n"
+                                    "Cache-Control: no-store\r\nContent-Length: %zu\r\n\r\n", blen);
+                                send_all(cfd, hdr, (size_t)hlen);
+                                send_all(cfd, mf, blen);
                             } else if (uri.rfind("/frame.jpg", 0) == 0) {
                                 std::vector<uint8_t> jpg;
                                 {
@@ -1700,6 +1765,7 @@ int main(int argc, char **argv) {
                                 std::string act = query_param(uri, "action");
                                 std::string zm = query_param(uri, "zoom");
                                 std::string pk = query_param(uri, "peaking");
+                                std::string fc = query_param(uri, "false_color");
                                 std::string zb = query_param(uri, "zebras");
                                 std::string aw = query_param(uri, "awb_lock");
                                 std::string et = query_param(uri, "ettr");
@@ -1710,6 +1776,7 @@ int main(int argc, char **argv) {
 
                                 if (!zm.empty()) mon.focus_zoom.store(zm != "0");
                                 if (!pk.empty()) mon.peaking.store(pk != "0");
+                                if (!fc.empty()) mon.false_color.store(fc != "0");
                                 if (!zb.empty()) mon.zebras.store(zb != "0");
                                 if (!aw.empty()) { mon.awb_locked.store(aw != "0"); mon.controls_dirty.store(true); }
                                 if (!et.empty()) { mon.ettr_highlight_safe.store(et != "0"); mon.controls_dirty.store(true); }
@@ -1750,6 +1817,7 @@ int main(int argc, char **argv) {
                                 float focus_val = 0.0f, fbal = 0.0f;
                                 float fzones[5]{};
                                 uint32_t hr[32]{}, hg[32]{}, hb[32]{};
+                                uint8_t wlo[32]{}, wavg[32]{}, whi[32]{};
                                 {
                                     std::lock_guard<std::mutex> jlk(mon.jpeg_mu);
                                     focus_val = mon.focus_score;
@@ -1758,6 +1826,9 @@ int main(int argc, char **argv) {
                                     std::memcpy(hr, mon.hist_r, sizeof(hr));
                                     std::memcpy(hg, mon.hist_g, sizeof(hg));
                                     std::memcpy(hb, mon.hist_b, sizeof(hb));
+                                    std::memcpy(wlo, mon.wf_min, sizeof(wlo));
+                                    std::memcpy(wavg, mon.wf_avg, sizeof(wavg));
+                                    std::memcpy(whi, mon.wf_max, sizeof(whi));
                                 }
                                 std::string probe_dir = live_daemon ? std::string(output_dir) : std::string(output_path);
                                 uint64_t free_b = query_disk_free_bytes(probe_dir);
@@ -1774,6 +1845,15 @@ int main(int argc, char **argv) {
                                     s += "]";
                                     return s;
                                 };
+                                auto arr32u8 = [](const uint8_t a[32]) {
+                                    std::string s = "[";
+                                    for (int i = 0; i < 32; ++i) {
+                                        if (i) s += ",";
+                                        s += std::to_string((unsigned)a[i]);
+                                    }
+                                    s += "]";
+                                    return s;
+                                };
                                 char body[2304];
                                 int blen = std::snprintf(body, sizeof(body),
                                     "{\"recording\":%s,\"codec\":\"%s\",\"current_clip\":\"%s\","
@@ -1781,7 +1861,7 @@ int main(int argc, char **argv) {
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
                                     "\"focus_score\":%.2f,\"focus_zones\":[%.2f,%.2f,%.2f,%.2f,%.2f],\"focus_balance\":%.3f,"
-                                    "\"focus_zoom\":%s,\"peaking\":%s,\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
+                                    "\"focus_zoom\":%s,\"peaking\":%s,\"false_color\":%s,\"zebras\":%s,\"awb_locked\":%s,\"ettr\":%s,"
                                     "\"cinepi_redis\":%s,\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
@@ -1794,6 +1874,7 @@ int main(int argc, char **argv) {
                                     (double)fbal,
                                     mon.focus_zoom.load() ? "true" : "false",
                                     mon.peaking.load() ? "true" : "false",
+                                    mon.false_color.load() ? "true" : "false",
                                     mon.zebras.load() ? "true" : "false",
                                     mon.awb_locked.load() ? "true" : "false",
                                     mon.ettr_highlight_safe.load() ? "true" : "false",
@@ -1802,7 +1883,9 @@ int main(int argc, char **argv) {
                                     (unsigned long long)free_b, est_min);
                                 std::string full_json = std::string(body, (size_t)blen) +
                                     "\"hist_r\":" + arr32(hr) + ",\"hist_g\":" + arr32(hg) +
-                                    ",\"hist_b\":" + arr32(hb) + "}";
+                                    ",\"hist_b\":" + arr32(hb) +
+                                    ",\"wf_min\":" + arr32u8(wlo) + ",\"wf_avg\":" + arr32u8(wavg) +
+                                    ",\"wf_max\":" + arr32u8(whi) + "}";
                                 char hdr[256];
                                 int hlen = std::snprintf(hdr, sizeof(hdr),
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

@@ -555,6 +555,14 @@ def cmd_render(args):
     g_sigma = float(grain.get("sigma", 0.0)) if grain.get("enabled") else 0.0
     g_seed = int(grain.get("seed_base", 0))
 
+    psf_prof = None
+    if getattr(args, "psf", None):
+        raw_psf = json.loads(args.psf.read_text())
+        psf_prof = raw_psf.get("psf_profile") if raw_psf.get("schema") == "gpr.camera_profile.v1" else raw_psf
+    elif isinstance(hdr.get("metadata"), dict) and hdr["metadata"].get("psf_profile"):
+        psf_prof = hdr["metadata"]["psf_profile"]
+    use_psf = bool(psf_prof and psf_prof.get("zone_kernels") and not args.no_psf)
+
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as sf:
         spec_file = Path(sf.name)
         sf.write(
@@ -575,6 +583,13 @@ def cmd_render(args):
                     f"WARP {pl} {cx:.7f} {cy:.7f} "
                     f"{kr0:.8f} {kr1:.8f} {kr2:.8f} {kr3:.8f} {kt0:.8f} {kt1:.8f}\n"
                 )
+        if use_psf:
+            ks = int(psf_prof.get("kernel_size", 7))
+            zk = psf_prof["zone_kernels"]
+            for zr in range(min(3, len(zk))):
+                for zc in range(min(3, len(zk[zr]))):
+                    flat_k = " ".join(f"{float(v):.7f}" for row in zk[zr][zc] for v in row)
+                    sf.write(f"PSF {zr} {zc} {ks} {flat_k}\n")
         for black, white, wb, m, noise_s, noise_o in cals:
             m_flat = " ".join(f"{float(v):.7f}" for v in m.reshape(-1))
             sf.write(
@@ -590,6 +605,8 @@ def cmd_render(args):
             "--demosaic", str(args.demosaic),
             "--dpc", "off" if args.no_dpc else "on",
             "--ca-correct", "off" if args.no_ca else "on",
+            "--psf-deconvolve", "on" if use_psf else "off",
+            "--psf-iters", str(args.psf_iters),
             "--temporal-denoise", str(args.temporal_denoise),
             "--temporal-strength", f"{float(args.temporal_strength):.4f}",
             "--threads", str(args.threads),
@@ -659,6 +676,7 @@ def cmd_render(args):
         "demosaic": args.demosaic,
         "defect_pixel_correction": not args.no_dpc,
         "lateral_ca_correction": bool(warp_planes) and not args.no_ca,
+        "psf_deconvolution": use_psf,
         "temporal_denoise": args.temporal_denoise,
         "gain_map_planes": len(gain_maps) if not args.no_shading else 0,
         "clip": str(args.clip),
@@ -683,6 +701,7 @@ def cmd_calibrate(args):
         "dark-frame": gpr_calibrate_sensor.cmd_dark_frame,
         "color-chart": gpr_calibrate_sensor.cmd_color_chart,
         "lens-geometry": gpr_calibrate_sensor.cmd_lens_geometry,
+        "psf": gpr_calibrate_sensor.cmd_psf,
         "compile-profile": gpr_calibrate_sensor.cmd_compile_profile,
         "analyze": gpr_calibrate_sensor.cmd_analyze,
     }[args.cal_cmd](args)
@@ -790,6 +809,9 @@ def main():
     ren.add_argument("--no-dpc", action="store_true", help="Disable Bayer hot/dead defect-pixel suppression")
     ren.add_argument("--no-shading", action="store_true", help="Disable DNG OpcodeList2 GainMap lens-shading")
     ren.add_argument("--no-ca", action="store_true", help="Disable DNG OpcodeList3 WarpRectilinear lateral-CA correction")
+    ren.add_argument("--psf", type=Path, help="Optional gpr.psf_profile.v1 or gpr.camera_profile.v1 JSON for spatially-varying PSF deconvolution")
+    ren.add_argument("--psf-iters", type=int, default=3, help="Damped Richardson-Lucy PSF deconvolution iterations (default 3)")
+    ren.add_argument("--no-psf", action="store_true", help="Disable PSF deconvolution even if embedded")
     ren.add_argument("--threads", type=int, default=4)
     ren.add_argument("--recover", action="store_true")
     ren.add_argument("--render-pipe-bin", type=Path)
@@ -843,6 +865,14 @@ def main():
     clg.add_argument("--decoder-bin", type=Path)
     clg.add_argument("--output", type=Path)
 
+    cpsf = csub.add_parser("psf")
+    cpsf.add_argument("clip", type=Path)
+    cpsf.add_argument("--black-level", default="256.0")
+    cpsf.add_argument("--aperture", type=float, default=1.4)
+    cpsf.add_argument("--kernel-size", type=int, choices=(5, 7), default=7)
+    cpsf.add_argument("--decoder-bin", type=Path)
+    cpsf.add_argument("--output", type=Path)
+
     ccp = csub.add_parser("compile-profile")
     ccp.add_argument("--name", default="Custom Cinema Profile")
     ccp.add_argument("--dark", type=Path)
@@ -850,6 +880,7 @@ def main():
     ccp.add_argument("--color", type=Path)
     ccp.add_argument("--geometry", type=Path)
     ccp.add_argument("--noise", type=Path)
+    ccp.add_argument("--psf", type=Path)
     ccp.add_argument("--base-metadata", type=Path)
     ccp.add_argument("--output", type=Path)
 

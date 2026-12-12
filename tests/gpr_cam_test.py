@@ -7,6 +7,7 @@
 """
 import argparse
 import json
+import math
 from pathlib import Path
 import platform
 import shutil
@@ -996,6 +997,99 @@ class GprCamTest(unittest.TestCase):
                 check=True, capture_output=True, text=True,
             )
             self.assertIn("GPR_CPACK_DEB=ON", dry_res.stdout)
+
+    def test_psf_starfield_calibration_and_deconvolution_render(self):
+        """Verify 9-zone pinhole PSF/MTF50 calibration and C++ NoiseProfile-gated Richardson-Lucy deconvolution."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w, h, bits = 192, 144, 12
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+
+            # Synthesize a 6x5 pinhole starfield with tight center PSF (sigma=1.2 px) and wider corner PSF (sigma=2.4 px)
+            star_img = np.zeros((h, w), dtype=np.float64)
+            cx_i, cy_i = (w - 1) * 0.5, (h - 1) * 0.5
+            for gy in np.linspace(22, h - 22, 5):
+                for gx in np.linspace(24, w - 24, 6):
+                    r_norm = math.hypot((gx - cx_i) / cx_i, (gy - cy_i) / cy_i) / math.sqrt(2.0)
+                    sig = 1.2 + 1.4 * r_norm
+                    star_img += 2600.0 * np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2) / (2.0 * sig * sig))
+
+            star_bayer = np.clip(np.round(256.0 + star_img), 0, 4095).astype(np.uint16)
+            star_raw = root / "stars.raw"
+            star_bayer.tofile(star_raw)
+            meta_p = root / "meta.json"
+            meta_p.write_text(json.dumps(metadata(width=w, height=h, bits=bits, cfa="BGGR")))
+
+            star_clip = root / "stars.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(star_raw), "--source-metadata", str(meta_p),
+                "--output", str(star_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "2", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True)
+
+            psf_json = root / "psf.json"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "calibrate", "psf",
+                str(star_clip), "--aperture", "1.4", "--decoder-bin", str(args.decoder),
+                "--output", str(psf_json),
+            ], check=True, capture_output=True)
+            psf = json.loads(psf_json.read_text())
+            self.assertEqual(psf["schema"], "gpr.psf_profile.v1")
+            self.assertGreaterEqual(psf["dots_detected"], 20)
+            # Corner PSF must be wider (higher FWHM, lower MTF50) than center PSF!
+            self.assertGreater(psf["corner_fwhm_px"], psf["center_fwhm_px"] * 1.15)
+            self.assertLess(psf["corner_mtf50_cy_px"], psf["center_mtf50_cy_px"])
+
+            # Now test C++ Richardson-Lucy deconvolution on a Gaussian-blurred high-contrast bar chart
+            sharp_bar = np.where((xx >= 50) & (xx <= 140) & (yy >= 40) & (yy <= 104), 2400.0, 400.0)
+            # Apply 7x7 Gaussian blur (sigma = 1.6 px)
+            ky, kx = np.mgrid[-3:4, -3:4].astype(np.float64)
+            k7 = np.exp(-(kx * kx + ky * ky) / (2.0 * 1.6 * 1.6))
+            k7 /= k7.sum()
+            pad = np.pad(sharp_bar, 3, mode="edge")
+            blurred = np.zeros_like(sharp_bar)
+            for dy in range(7):
+                for dx in range(7):
+                    blurred += k7[dy, dx] * pad[dy:dy + h, dx:dx + w]
+            blur_raw = root / "blur.raw"
+            np.clip(np.round(256.0 + blurred), 0, 4095).astype(np.uint16).tofile(blur_raw)
+            blur_clip = root / "blur.gvid"
+            subprocess.run([
+                sys.executable, str(TOOLS / "gpr_cam.py"), "record",
+                "--input", str(blur_raw), "--source-metadata", str(meta_p),
+                "--output", str(blur_clip), "--width", str(w), "--height", str(h),
+                "--cfa", "BGGR", "--sample-bits", str(bits),
+                "--codec", "bl01", "--frames", "1", "--fps", "24",
+                "--workspace-mib", "0", "--capture-bin", str(args.capture),
+            ], check=True, capture_output=True)
+
+            spec_lines = ["LOOK 0.0 1.0 1.0 1.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0"]
+            k7_flat = " ".join(f"{v:.7f}" for v in k7.reshape(-1))
+            for zr in range(3):
+                for zc in range(3):
+                    spec_lines.append(f"PSF {zr} {zc} 7 {k7_flat}")
+            spec_lines.append("FRAME 256.0 4095.0 1.0 1.0 1.0 1 0 0 0 1 0 0 0 1 1.0e-5 1.0e-8")
+            sp = root / "psf_spec.txt"
+            sp.write_text("\n".join(spec_lines) + "\n")
+
+            out_off = root / "psf_off.rgb48"
+            out_on = root / "psf_on.rgb48"
+            subprocess.run([str(args.render_pipe), "--clip", str(blur_clip), "--spec", str(sp),
+                            "--psf-deconvolve", "off", "--output-raw", str(out_off)], check=True, capture_output=True)
+            subprocess.run([str(args.render_pipe), "--clip", str(blur_clip), "--spec", str(sp),
+                            "--psf-deconvolve", "on", "--psf-iters", "4", "--output-raw", str(out_on)], check=True, capture_output=True)
+
+            im_off = np.fromfile(out_off, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+            im_on = np.fromfile(out_on, dtype="<u2").reshape(h, w, 3).astype(np.float64) / 65535.0
+            # Peak edge gradient at the vertical bar edge (x=47..54, y=50..94) must be > 22% steeper after damped RL!
+            grad_off = float(np.max(np.abs(np.diff(im_off[50:94, 46:56, 1], axis=1))))
+            grad_on = float(np.max(np.abs(np.diff(im_on[50:94, 46:56, 1], axis=1))))
+            self.assertGreater(grad_on, grad_off * 1.22)
+            # Verify damping prevents ringing blow-up on the dark background
+            self.assertLess(float(np.mean(im_on[50:94, 10:30, 1])), float(np.mean(im_off[50:94, 10:30, 1])) + 0.01)
 
 
 if __name__ == "__main__":

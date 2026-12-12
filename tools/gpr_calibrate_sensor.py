@@ -904,10 +904,214 @@ def cmd_lens_geometry(args):
     print(text, end="")
 
 
-# ---- 5. Unified Camera Profile Compiler (gpr.camera_profile.v1) ----
+# ---- 5. Spatially-Varying 9-Zone PSF / MTF50 Aperture Calibration (gpr.psf_profile.v1) ----
+
+def _kernel_optical_metrics(kernel, pixel_scale: float = 2.0):
+    """Compute FWHM (sensor pixels), astigmatism ratio, and 2D FFT MTF50 (cy/px) for a 2D PSF kernel."""
+    import numpy as np
+    k = np.maximum(0.0, np.asarray(kernel, dtype=np.float64))
+    tot = float(k.sum())
+    if tot <= 1e-12:
+        return {"fwhm_px": 0.0, "mtf50_cy_px": 0.5, "astigmatism_ratio": 1.0}
+    k = k / tot
+    ks = k.shape[0]
+    rad = ks // 2
+    yy, xx = np.mgrid[-rad:rad + 1, -rad:rad + 1].astype(np.float64)
+    mx = float(np.sum(k * xx))
+    my = float(np.sum(k * yy))
+    var_x = max(1e-4, float(np.sum(k * ((xx - mx) ** 2))))
+    var_y = max(1e-4, float(np.sum(k * ((yy - my) ** 2))))
+    sig_x = math.sqrt(var_x)
+    sig_y = math.sqrt(var_y)
+    fwhm_px = 2.35482 * math.sqrt(0.5 * (var_x + var_y)) * pixel_scale
+    astig = max(sig_x, sig_y) / max(1e-4, min(sig_x, sig_y))
+
+    # 2D FFT Optical Transfer Function (MTF = |OTF|) zero-padded to 64x64
+    n_fft = 64
+    pad = np.zeros((n_fft, n_fft), dtype=np.float64)
+    pad[:ks, :ks] = k
+    otf = np.abs(np.fft.fft2(pad))
+    otf /= max(1e-12, float(otf[0, 0]))
+    fy = np.fft.fftfreq(n_fft)[:, None]
+    fx = np.fft.fftfreq(n_fft)[None, :]
+    fr = np.hypot(fx, fy)
+    # Sample radial MTF curve in 32 bins from 0..0.5 cy/half-px -> divide by pixel_scale for cy/sensor-px
+    freqs = np.linspace(0.0, 0.5, 40)
+    mtf50_half = 0.5
+    prev_f, prev_m = 0.0, 1.0
+    for f_cur in freqs[1:]:
+        ring = (fr >= f_cur - 0.015) & (fr < f_cur + 0.015)
+        if not np.any(ring):
+            continue
+        m_cur = float(np.mean(otf[ring]))
+        if m_cur <= 0.5:
+            frac = (prev_m - 0.5) / max(1e-6, prev_m - m_cur)
+            mtf50_half = prev_f + frac * (f_cur - prev_f)
+            break
+        prev_f, prev_m = f_cur, m_cur
+    return {
+        "fwhm_px": round(fwhm_px, 3),
+        "mtf50_cy_px": round(mtf50_half / max(1.0, pixel_scale), 4),
+        "astigmatism_ratio": round(astig, 3),
+    }
+
+
+def _shift_patch_bilinear(patch, dx: float, dy: float):
+    import numpy as np
+    h, w = patch.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    sx = np.clip(xx + dx, 0.0, w - 1.0001)
+    sy = np.clip(yy + dy, 0.0, h - 1.0001)
+    x0 = np.floor(sx).astype(np.int32)
+    y0 = np.floor(sy).astype(np.int32)
+    fx = sx - x0
+    fy = sy - y0
+    top = patch[y0, x0] * (1.0 - fx) + patch[y0, x0 + 1] * fx
+    bot = patch[y0 + 1, x0] * (1.0 - fx) + patch[y0 + 1, x0 + 1] * fx
+    return top * (1.0 - fy) + bot * fy
+
+
+def analyze_psf_starfield(avg_bayer, cfa: str, black_4=None, aperture_fstop: float = 1.4,
+                          kernel_size: int = 7, grid_rows: int = 3, grid_cols: int = 3):
+    """Estimate spatially-varying 3x3 zone 2D PSF kernels & MTF50 from an isolated pinhole/dot-grid frame."""
+    import numpy as np
+    if kernel_size not in (5, 7):
+        raise ValueError("kernel_size must be 5 or 7")
+    if black_4 is None:
+        black_4 = [256.0, 256.0, 256.0, 256.0]
+    rgb = _bayer_to_half_rgb(avg_bayer, cfa, black_4)
+    hh, hw, _ = rgb.shape
+    lum = 0.25 * rgb[:, :, 0] + 0.5 * rgb[:, :, 1] + 0.25 * rgb[:, :, 2]
+    bg = float(np.percentile(lum, 20.0))
+    sig = np.maximum(0.0, lum - bg)
+
+    rad = kernel_size // 2
+    margin = rad + 3
+    peak_max = float(np.max(sig[margin:-margin, margin:-margin])) if (hh > 2 * margin and hw > 2 * margin) else 0.0
+    thresh = max(12.0, peak_max * 0.22)
+
+    zone_patches = [[[] for _ in range(grid_cols)] for _ in range(grid_rows)]
+    all_patches = []
+    rgb_patches = [[], [], []]
+    yy_k, xx_k = np.mgrid[-rad:rad + 1, -rad:rad + 1].astype(np.float64)
+
+    for iy in range(margin, hh - margin):
+        if float(np.max(sig[iy, margin:hw - margin])) < thresh:
+            continue
+        for ix in range(margin, hw - margin):
+            v = sig[iy, ix]
+            if v < thresh:
+                continue
+            if v < float(np.max(sig[iy - 4:iy + 5, ix - 4:ix + 5])):
+                continue
+            ring_blk = sig[iy - rad - 1:iy + rad + 2, ix - rad - 1:ix + rad + 2]
+            perim = np.concatenate([ring_blk[0, :], ring_blk[-1, :], ring_blk[1:-1, 0], ring_blk[1:-1, -1]])
+            loc_bg = float(np.median(perim))
+            p_raw = np.maximum(0.0, sig[iy - rad:iy + rad + 1, ix - rad:ix + rad + 1] - loc_bg)
+            tot = float(p_raw.sum())
+            if tot <= 1e-6:
+                continue
+            dx = float(np.sum(p_raw * xx_k) / tot)
+            dy = float(np.sum(p_raw * yy_k) / tot)
+            if abs(dx) > 1.5 or abs(dy) > 1.5:
+                continue
+            p_cent = _shift_patch_bilinear(p_raw, dx, dy)
+            p_sum = float(p_cent.sum())
+            if p_sum <= 1e-6:
+                continue
+            p_norm = p_cent / p_sum
+            zr = min(grid_rows - 1, max(0, int(grid_rows * iy / max(1, hh))))
+            zc = min(grid_cols - 1, max(0, int(grid_cols * ix / max(1, hw))))
+            zone_patches[zr][zc].append(p_norm)
+            all_patches.append(p_norm)
+            for ch in range(3):
+                c_blk = rgb[iy - rad - 1:iy + rad + 2, ix - rad - 1:ix + rad + 2, ch]
+                c_perim = np.concatenate([c_blk[0, :], c_blk[-1, :], c_blk[1:-1, 0], c_blk[1:-1, -1]])
+                c_p = np.maximum(0.0, rgb[iy - rad:iy + rad + 1, ix - rad:ix + rad + 1, ch] - float(np.median(c_perim)))
+                cs = float(c_p.sum())
+                if cs > 1e-6:
+                    rgb_patches[ch].append(_shift_patch_bilinear(c_p, dx, dy) / cs)
+
+    if not all_patches:
+        delta = np.zeros((kernel_size, kernel_size), dtype=np.float64)
+        delta[rad, rad] = 1.0
+        global_k = delta
+    else:
+        global_k = np.median(np.stack(all_patches, axis=0), axis=0)
+        global_k = global_k / max(1e-12, float(global_k.sum()))
+
+    zone_kernels = []
+    zone_metrics = []
+    for zr in range(grid_rows):
+        row_k = []
+        for zc in range(grid_cols):
+            plist = zone_patches[zr][zc]
+            if plist:
+                zk = np.median(np.stack(plist, axis=0), axis=0)
+                zk = zk / max(1e-12, float(zk.sum()))
+            else:
+                zk = global_k.copy()
+            row_k.append([[round(float(zk[r, c]), 6) for c in range(kernel_size)] for r in range(kernel_size)])
+            met = _kernel_optical_metrics(zk, pixel_scale=2.0)
+            met["zone"] = [zr, zc]
+            met["dots"] = len(plist)
+            zone_metrics.append(met)
+        zone_kernels.append(row_k)
+
+    rgb_fwhm = []
+    for ch in range(3):
+        if rgb_patches[ch]:
+            ck = np.median(np.stack(rgb_patches[ch], axis=0), axis=0)
+            rgb_fwhm.append(_kernel_optical_metrics(ck, pixel_scale=2.0)["fwhm_px"])
+        else:
+            rgb_fwhm.append(_kernel_optical_metrics(global_k, pixel_scale=2.0)["fwhm_px"])
+
+    ctr_met = zone_metrics[4] if len(zone_metrics) == 9 else zone_metrics[0]
+    corner_ids = [0, 2, 6, 8] if len(zone_metrics) == 9 else [0]
+    corner_fwhm = round(float(np.mean([zone_metrics[i]["fwhm_px"] for i in corner_ids])), 3)
+    corner_mtf50 = round(float(np.mean([zone_metrics[i]["mtf50_cy_px"] for i in corner_ids])), 4)
+
+    return {
+        "schema": "gpr.psf_profile.v1",
+        "width": int(avg_bayer.shape[1]),
+        "height": int(avg_bayer.shape[0]),
+        "aperture_fstop": round(float(aperture_fstop), 2),
+        "kernel_size": kernel_size,
+        "grid_rows": grid_rows,
+        "grid_cols": grid_cols,
+        "dots_detected": len(all_patches),
+        "center_fwhm_px": ctr_met["fwhm_px"],
+        "corner_fwhm_px": corner_fwhm,
+        "center_mtf50_cy_px": ctr_met["mtf50_cy_px"],
+        "corner_mtf50_cy_px": corner_mtf50,
+        "rgb_fwhm_px": rgb_fwhm,
+        "zone_kernels": zone_kernels,
+        "zone_metrics": zone_metrics,
+    }
+
+
+def cmd_psf(args):
+    import numpy as np
+    from gpr_cam import find_binary
+    decoder = find_binary("stock_video", args.decoder_bin)
+    cfa, _, _, _ = _read_clip_cfa_and_bits(args.clip)
+    frames = extract_dng_frames(args.clip, decoder)
+    avg = np.mean(np.stack(frames, axis=0), axis=0)
+    black_4 = [float(x) for x in args.black_level.split(",")] if "," in str(args.black_level) else [float(args.black_level)] * 4
+    report = analyze_psf_starfield(
+        avg, cfa, black_4=black_4, aperture_fstop=args.aperture, kernel_size=args.kernel_size,
+    )
+    text = json.dumps(report, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(text)
+    print(text, end="")
+
+
+# ---- 6. Unified Camera Profile Compiler (gpr.camera_profile.v1) ----
 
 def compile_camera_profile(name: str, dark: dict = None, flat: dict = None,
-                           color: dict = None, geom: dict = None, noise: dict = None) -> dict:
+                           color: dict = None, geom: dict = None, noise: dict = None,
+                           psf: dict = None) -> dict:
     prof = {
         "schema": PROFILE_SCHEMA,
         "profile_name": name,
@@ -940,6 +1144,8 @@ def compile_camera_profile(name: str, dark: dict = None, flat: dict = None,
         prof["extra_dng_tags"].append(geom["dng_tag_51022"])
     if noise:
         prof["noise_profile"] = noise
+    if psf:
+        prof["psf_profile"] = psf
     return prof
 
 
@@ -962,7 +1168,8 @@ def cmd_compile_profile(args):
     color = json.loads(args.color.read_text()) if args.color else None
     geom = json.loads(args.geometry.read_text()) if args.geometry else None
     noise = json.loads(args.noise.read_text()) if args.noise else None
-    prof = compile_camera_profile(args.name, dark=dark, flat=flat, color=color, geom=geom, noise=noise)
+    psf = json.loads(args.psf.read_text()) if getattr(args, "psf", None) else None
+    prof = compile_camera_profile(args.name, dark=dark, flat=flat, color=color, geom=geom, noise=noise, psf=psf)
 
     if args.base_metadata:
         base = json.loads(args.base_metadata.read_text())
@@ -1035,6 +1242,14 @@ def main():
     lg.add_argument("--decoder-bin", type=Path)
     lg.add_argument("--output", type=Path)
 
+    ps = sub.add_parser("psf", help="Measure spatially-varying 3x3 zone 2D PSF & MTF50 from a pinhole/dot-grid clip")
+    ps.add_argument("clip", type=Path, help="Isolated pinhole/dot-grid BL01 .gvid clip")
+    ps.add_argument("--black-level", default="256.0")
+    ps.add_argument("--aperture", type=float, default=1.4, help="Lens aperture f-number (e.g. 1.4, 2.8, 5.6)")
+    ps.add_argument("--kernel-size", type=int, choices=(5, 7), default=7)
+    ps.add_argument("--decoder-bin", type=Path)
+    ps.add_argument("--output", type=Path)
+
     cp = sub.add_parser("compile-profile", help="Bundle calibration JSONs into a gpr.camera_profile.v1 file")
     cp.add_argument("--name", default="Custom Cinema Profile")
     cp.add_argument("--dark", type=Path)
@@ -1042,6 +1257,7 @@ def main():
     cp.add_argument("--color", type=Path)
     cp.add_argument("--geometry", type=Path)
     cp.add_argument("--noise", type=Path)
+    cp.add_argument("--psf", type=Path)
     cp.add_argument("--base-metadata", type=Path)
     cp.add_argument("--output", type=Path)
 
@@ -1053,6 +1269,7 @@ def main():
         "dark-frame": cmd_dark_frame,
         "color-chart": cmd_color_chart,
         "lens-geometry": cmd_lens_geometry,
+        "psf": cmd_psf,
         "compile-profile": cmd_compile_profile,
     }[args.cmd](args)
 
