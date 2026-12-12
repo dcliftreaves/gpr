@@ -41,6 +41,7 @@ def find_binary(name: str, explicit: Path = None, hint_bin: Path = None) -> Path
     ext = ".exe" if os.name == "nt" and not name.endswith(".exe") else ""
     names = [name + ext, name] if ext else [name]
     roots = [
+        REPO_ROOT / "bin",
         REPO_ROOT / "build/raw-video-sdk",
         REPO_ROOT / "build/raw-video-sdk/source/app/stock_video",
         REPO_ROOT / "build/raw-video",
@@ -554,6 +555,11 @@ def _encoder_ffmpeg_args(enc: str):
     if enc == "prores_vt":
         return [
             "-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        ]
+    if enc == "prores_aw":
+        return [
+            "-c:v", "prores_aw", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-threads", "0",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
         ]
     if enc == "dnxhr":
@@ -1144,8 +1150,8 @@ def main():
     ren.add_argument("--metadata-file", type=Path)
     ren.add_argument("--audio", type=Path, help="Optional WAV audio file (auto-detected if <clip>.wav exists)")
     ren.add_argument("--no-audio", action="store_true", help="Do not auto-mux companion WAV audio sidecar")
-    ren.add_argument("--encoder", choices=("auto", "prores_vt", "prores_ks", "dnxhr"), default="auto",
-                     help="FFmpeg video encoder: 'auto' (VideoToolbox hardware ProRes on macOS, multi-threaded prores_ks on Windows/Linux), 'prores_vt', 'prores_ks', or 'dnxhr' (10-bit DNxHR HQX)")
+    ren.add_argument("--encoder", choices=("auto", "prores_vt", "prores_ks", "prores_aw", "dnxhr"), default="auto",
+                     help="FFmpeg video encoder: 'auto' (VideoToolbox ProRes on macOS, multi-threaded prores_ks on Windows/Linux), 'prores_vt', 'prores_ks', 'prores_aw', or 'dnxhr' (10-bit DNxHR HQX for Windows/Linux Resolve & Kdenlive)")
     ren.add_argument("--demosaic", choices=("ha", "bilinear"), default="ha",
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
     ren.add_argument("--transfer", choices=("auto", "filmic", "logc", "rec709"), default="auto",
