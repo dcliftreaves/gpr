@@ -40,8 +40,11 @@ TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import raw_media
-import stock_look
 import stock_video
+try:
+    import stock_look
+except ImportError:
+    stock_look = None
 
 
 def xdr_opaque(data: bytes) -> bytes:
@@ -215,7 +218,7 @@ class VirtualCinemaDngArchive:
             self.entries.append(entry)
 
         clip_meta = self.header.get("metadata")
-        if isinstance(clip_meta, dict) and clip_meta.get("look"):
+        if stock_look is not None and isinstance(clip_meta, dict) and clip_meta.get("look"):
             amf_bytes = stock_look.to_amf_xml(stock_look.validate(clip_meta["look"])).encode("utf-8")
             self.by_name["clip.amf"] = len(self.entries)
             self.entries.append({"name": "clip.amf", "kind": "static", "data": amf_bytes, "size": len(amf_bytes)})
