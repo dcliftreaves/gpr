@@ -44,8 +44,11 @@ python3 tools/gpr_cam.py render clip_an02.gvid --output clip_filmic.mov
 python3 tools/gpr_cam.py render clip_an02.gvid --output clip_dnxhr.mov  --encoder dnxhr
 python3 tools/gpr_cam.py render clip_an02.gvid --output clip_logc.mov   --transfer logc
 
-# 3. Or mount the .gvid instantly as zero-copy Virtual CinemaDNG on macOS/Linux (no disk extraction!)
+# 3. Or mount the .gvid instantly as zero-copy Virtual CinemaDNG (no disk extraction!)
+#    macOS/Linux (built-in loopback NFSv3):
 python3 tools/gpr_cam.py mount clip_an02.gvid /tmp/Resolve_Reel --cfr-sync
+#    Windows (built-in WebDAV loopback or WinFsp native drive, OR drag-and-drop onto tools/Mount_GVID_Virtual_CinemaDNG.bat):
+python tools/gpr_cam.py mount clip_an02.gvid Z: --backend auto --cfr-sync
 ```
 
 ### Measured Results on Official CinePi 4K Footage (`3872×2180`, 24 fps)

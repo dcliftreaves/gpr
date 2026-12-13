@@ -18,10 +18,13 @@ audio sync.
 """
 import argparse
 from collections import OrderedDict
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import socketserver
 import struct
@@ -29,14 +32,19 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import quote, unquote
+from xml.sax.saxutils import escape as xml_escape
 import zlib
 
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import raw_media
-import stock_look
 import stock_video
+try:
+    import stock_look
+except ImportError:
+    stock_look = None
 
 
 def xdr_opaque(data: bytes) -> bytes:
@@ -210,7 +218,7 @@ class VirtualCinemaDngArchive:
             self.entries.append(entry)
 
         clip_meta = self.header.get("metadata")
-        if isinstance(clip_meta, dict) and clip_meta.get("look"):
+        if stock_look is not None and isinstance(clip_meta, dict) and clip_meta.get("look"):
             amf_bytes = stock_look.to_amf_xml(stock_look.validate(clip_meta["look"])).encode("utf-8")
             self.by_name["clip.amf"] = len(self.entries)
             self.entries.append({"name": "clip.amf", "kind": "static", "data": amf_bytes, "size": len(amf_bytes)})
@@ -717,6 +725,354 @@ class Nfs3RpcHandler(socketserver.BaseRequestHandler):
         self._send_rpc_reply(xid, 0, struct.pack(">III", 30, 0, 0))  # NFS3ERR_ROFS
 
 
+def _webdav_content_type(name: str) -> str:
+    low = name.lower()
+    if low.endswith(".dng"):
+        return "image/x-adobe-dng"
+    if low.endswith(".json"):
+        return "application/json"
+    if low.endswith(".wav"):
+        return "audio/wav"
+    if low.endswith(".amf") or low.endswith(".xml"):
+        return "application/xml"
+    return "application/octet-stream"
+
+
+def _resolve_virtual_path(root_arc, raw_path: str):
+    """Resolve a URL/filesystem path against a VirtualCinemaDngArchive or VirtualCinemaDngReel."""
+    clean = unquote(raw_path.split("?", 1)[0])
+    parts = [p for p in clean.strip("/").split("/") if p]
+    if not parts:
+        return ("dir", root_arc, None, "/")
+    if len(parts) == 1:
+        name = parts[0]
+        if name in root_arc.subdir_by_name:
+            sd = root_arc.subdirs[root_arc.subdir_by_name[name]]
+            return ("dir", sd["archive"], None, f"/{quote(name)}/")
+        if name in root_arc.by_name:
+            idx = root_arc.by_name[name]
+            return ("file", root_arc, idx, f"/{quote(name)}")
+        return None
+    if len(parts) == 2 and parts[0] in root_arc.subdir_by_name:
+        sd = root_arc.subdirs[root_arc.subdir_by_name[parts[0]]]
+        sub_arc = sd["archive"]
+        if parts[1] in sub_arc.by_name:
+            idx = sub_arc.by_name[parts[1]]
+            return ("file", sub_arc, idx, f"/{quote(parts[0])}/{quote(parts[1])}")
+    return None
+
+
+class WebDavLoopbackServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, archive):
+        self.archive = archive
+        super().__init__(server_address, WebDavRequestHandler)
+
+
+class WebDavRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def _mtime_http(self, arc) -> str:
+        return formatdate(arc.mtime_ns / 1_000_000_000.0, usegmt=True)
+
+    def _mtime_iso(self, arc) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(arc.mtime_ns / 1_000_000_000.0))
+
+    def _dav_response_xml(self, href: str, is_dir: bool, size: int, arc, name: str = "") -> str:
+        res_type = "<D:collection/>" if is_dir else ""
+        ctype = "" if is_dir else f"<D:getcontenttype>{_webdav_content_type(name)}</D:getcontenttype>"
+        clen = "" if is_dir else f"<D:getcontentlength>{size}</D:getcontentlength>"
+        etag = f'"{arc.mtime_ns:x}-{size:x}"'
+        return (
+            "<D:response>"
+            f"<D:href>{xml_escape(href)}</D:href>"
+            "<D:propstat><D:prop>"
+            f"<D:resourcetype>{res_type}</D:resourcetype>"
+            f"{clen}{ctype}"
+            f"<D:getlastmodified>{self._mtime_http(arc)}</D:getlastmodified>"
+            f"<D:creationdate>{self._mtime_iso(arc)}</D:creationdate>"
+            f"<D:getetag>{xml_escape(etag)}</D:getetag>"
+            "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+            "</D:response>"
+        )
+
+    def do_OPTIONS(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("DAV", "1")
+        self.send_header("MS-Author-Via", "DAV")
+        self.send_header("Allow", "OPTIONS, PROPFIND, HEAD, GET")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_PROPFIND(self):  # noqa: N802
+        # Drain any request body (Windows WebClient sends XML propfind bodies)
+        cl = int(self.headers.get("Content-Length", "0") or "0")
+        if cl > 0:
+            self.rfile.read(cl)
+
+        resolved = _resolve_virtual_path(self.server.archive, self.path)
+        if resolved is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        kind, arc, idx, href = resolved
+        depth = self.headers.get("Depth", "1").strip().lower()
+        items = []
+        if kind == "dir":
+            items.append(self._dav_response_xml(href, True, 0, arc))
+            if depth != "0":
+                base = href if href.endswith("/") else href + "/"
+                for sd in arc.subdirs:
+                    items.append(self._dav_response_xml(
+                        f"{base}{quote(sd['name'])}/", True, 0, sd["archive"], sd["name"]
+                    ))
+                for entry in arc.entries:
+                    items.append(self._dav_response_xml(
+                        f"{base}{quote(entry['name'])}", False, entry["size"], arc, entry["name"]
+                    ))
+        else:
+            entry = arc.entries[idx]
+            items.append(self._dav_response_xml(href, False, entry["size"], arc, entry["name"]))
+
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<D:multistatus xmlns:D="DAV:">'
+            + "".join(items)
+            + "</D:multistatus>"
+        ).encode("utf-8")
+        self.send_response(207, "Multi-Status")
+        self.send_header("Content-Type", 'application/xml; charset="utf-8"')
+        self.send_header("DAV", "1")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_get_or_head(self, send_body: bool):
+        resolved = _resolve_virtual_path(self.server.archive, self.path)
+        if resolved is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        kind, arc, idx, _href = resolved
+        if kind == "dir":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        entry = arc.entries[idx]
+        fsize = entry["size"]
+        start, end = 0, fsize - 1
+        status = 200
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m:
+                s_str, e_str = m.group(1), m.group(2)
+                if s_str and e_str:
+                    start, end = int(s_str), min(fsize - 1, int(e_str))
+                elif s_str:
+                    start = int(s_str)
+                elif e_str:
+                    suffix = int(e_str)
+                    start = max(0, fsize - suffix)
+                if start >= fsize or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{fsize}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = 206
+
+        length = max(0, end - start + 1) if fsize > 0 else 0
+        self.send_response(status)
+        self.send_header("Content-Type", _webdav_content_type(entry["name"]))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Last-Modified", self._mtime_http(arc))
+        self.send_header("ETag", f'"{arc.mtime_ns:x}-{fsize:x}"')
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+        if send_body and length > 0:
+            pos = start
+            rem = length
+            chunk_sz = 262144
+            while rem > 0:
+                n = min(chunk_sz, rem)
+                data = arc.read_entry_slice(idx, pos, n)
+                if not data:
+                    break
+                self.wfile.write(data)
+                pos += len(data)
+                rem -= len(data)
+
+    def do_HEAD(self):  # noqa: N802
+        self._handle_get_or_head(send_body=False)
+
+    def do_GET(self):  # noqa: N802
+        self._handle_get_or_head(send_body=True)
+
+
+def _normalize_win_drive(mountpoint) -> str:
+    if mountpoint is None:
+        return "*"
+    s = str(mountpoint).strip().rstrip("\\/")
+    if len(s) == 1 and s.isalpha():
+        return s.upper() + ":"
+    if len(s) == 2 and s[0].isalpha() and s[1] == ":":
+        return s.upper()
+    return s
+
+
+def os_mount_webdav_windows(port: int, mountpoint) -> str:
+    drive = _normalize_win_drive(mountpoint)
+    url = f"http://127.0.0.1:{port}/"
+    cmd = ["net", "use", drive, url]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip()
+        raise RuntimeError(
+            f"Windows WebDAV mount failed ({res.returncode}): {' '.join(cmd)}\n{msg}\n"
+            "Hint: Ensure the Windows WebClient service is running (run 'net start webclient' in an Administrator prompt), "
+            "or install WinFsp + 'pip install winfspy' for a native local drive letter."
+        )
+    if drive == "*":
+        m = re.search(r"\b([A-Z]:)\b", res.stdout)
+        if m:
+            return m.group(1)
+    return drive
+
+
+def os_unmount_webdav_windows(drive: str):
+    if not drive or drive == "*":
+        return
+    subprocess.run(["net", "use", drive, "/delete", "/y"], capture_output=True, text=True)
+
+
+def _winfsp_available() -> bool:
+    if platform.system() != "Windows":
+        return False
+    try:
+        import winfspy  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _run_winfsp_server(archive, mountpoint, stop_ev: threading.Event, receipt_cb):
+    """Mount VirtualCinemaDngArchive/Reel as a native local Windows drive via WinFsp (winfspy)."""
+    from winfspy import BaseFileSystemOperations, FILE_ATTRIBUTE, FileSystem, NTStatusObjectNameNotFound
+    from winfspy.plumbing.win32_filetime import filetime_now
+
+    drive = _normalize_win_drive(mountpoint or "Z:")
+    if drive == "*":
+        drive = "Z:"
+
+    class _GvidWinFspOps(BaseFileSystemOperations):
+        def _lookup(self, path_str: str):
+            norm = path_str.replace("\\", "/")
+            res = _resolve_virtual_path(archive, norm)
+            if res is None:
+                raise NTStatusObjectNameNotFound()
+            return res
+
+        def _info(self, kind, arc, idx):
+            ft = int(arc.mtime_ns // 100) + 116444736000000000 if arc.mtime_ns else filetime_now()
+            is_dir = (kind == "dir")
+            size = 0 if is_dir else arc.entries[idx]["size"]
+            attrs = FILE_ATTRIBUTE.FILE_ATTRIBUTE_DIRECTORY if is_dir else FILE_ATTRIBUTE.FILE_ATTRIBUTE_READONLY
+            return {
+                "file_attributes": attrs,
+                "allocation_size": size,
+                "file_size": size,
+                "creation_time": ft,
+                "last_access_time": ft,
+                "last_write_time": ft,
+                "change_time": ft,
+                "index_number": 1 if is_dir else (idx + 2),
+            }
+
+        def get_volume_info(self):
+            total_b = sum(e["size"] for e in archive.entries) + sum(
+                sum(e["size"] for e in sd["archive"].entries) for sd in archive.subdirs
+            )
+            return {"total_size": max(total_b, 4096), "free_size": 0, "volume_label": "GPR_CinemaDNG"}
+
+        def get_security_by_name(self, file_name):
+            kind, arc, idx, _ = self._lookup(file_name)
+            info = self._info(kind, arc, idx)
+            return info["file_attributes"], None, False
+
+        def open(self, file_name, create_options, granted_access):
+            return self._lookup(file_name)
+
+        def close(self, file_context):
+            return
+
+        def get_file_info(self, file_context):
+            kind, arc, idx, _ = file_context
+            return self._info(kind, arc, idx)
+
+        def read(self, file_context, offset, length):
+            kind, arc, idx, _ = file_context
+            if kind != "file":
+                return b""
+            return arc.read_entry_slice(idx, offset, length)
+
+        def read_directory(self, file_context, marker):
+            kind, arc, _idx, _ = file_context
+            if kind != "dir":
+                return []
+            out = []
+            for sd in arc.subdirs:
+                item = self._info("dir", sd["archive"], None)
+                item["file_name"] = sd["name"]
+                out.append(item)
+            for i, e in enumerate(arc.entries):
+                item = self._info("file", arc, i)
+                item["file_name"] = e["name"]
+                out.append(item)
+            if marker is not None:
+                names = [x["file_name"] for x in out]
+                if marker in names:
+                    out = out[names.index(marker) + 1:]
+            return out
+
+    fs = FileSystem(
+        drive,
+        _GvidWinFspOps(),
+        sector_size=512,
+        sectors_per_allocation_unit=1,
+        volume_creation_time=filetime_now(),
+        volume_serial_number=0x47564944,
+        file_info_timeout=1000,
+        case_sensitive_search=False,
+        case_preserved_names=True,
+        unicode_on_disk=True,
+        read_only_volume=True,
+    )
+    fs.start()
+    try:
+        receipt_cb(drive)
+        while not stop_ev.is_set():
+            time.sleep(0.2)
+    finally:
+        fs.stop()
+
+
 def os_mount_nfs(port: int, mountpoint: Path, show_in_finder: bool = False):
     mountpoint = mountpoint.resolve()
     mountpoint.mkdir(parents=True, exist_ok=True)
@@ -771,36 +1127,42 @@ def build_virtual_target(source: Path, render_pipe_bin: Path, metadata_file: Pat
 def run_mount(clip: Path, mountpoint: Path = None, render_pipe_bin: Path = None,
               metadata_file: Path = None, recover: bool = False,
               cache_frames: int = 16, port: int = 0, serve_only: bool = False,
-              ready_file: Path = None, pad_drops: bool = None, show_in_finder: bool = False):
-    from gpr_cam import find_binary
-    rp_bin = find_binary("gpr_render_pipe", render_pipe_bin)
+              ready_file: Path = None, pad_drops: bool = None, show_in_finder: bool = False,
+              backend: str = "auto"):
+    if render_pipe_bin is not None:
+        rp_bin = Path(render_pipe_bin)
+    else:
+        from gpr_cam import find_binary
+        rp_bin = find_binary("gpr_render_pipe", render_pipe_bin)
     arc = build_virtual_target(
         clip, rp_bin, metadata_file=metadata_file,
         recover=recover, cache_frames=cache_frames, pad_drops=pad_drops,
     )
-    srv = Nfs3LoopbackServer(("127.0.0.1", port), arc)
-    actual_port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
 
-    mounted = False
+    chosen = (backend or "auto").lower()
+    if chosen == "auto":
+        if platform.system() == "Windows":
+            chosen = "winfsp" if (_winfsp_available() and not serve_only) else "webdav"
+        else:
+            chosen = "nfs"
+
     stop_ev = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop_ev.set())
+        try:
+            signal.signal(sig, lambda *_: stop_ev.set())
+        except Exception:
+            pass
 
-    try:
-        if not serve_only:
-            if not mountpoint:
-                raise ValueError("mountpoint is required unless --serve-only is set")
-            os_mount_nfs(actual_port, mountpoint, show_in_finder=show_in_finder)
-            mounted = True
-
+    def _emit_receipt(actual_mount, actual_port=None):
         receipt = {
             "schema": "gpr.cam_mount.v1",
+            "backend": chosen,
             "mode": "reel" if arc.subdirs else "single_clip",
             "clip": str(arc.clip_path),
-            "mountpoint": str(mountpoint.resolve()) if mountpoint else None,
-            "nfs_port": actual_port,
+            "mountpoint": str(actual_mount) if actual_mount else None,
+            "nfs_port": actual_port if chosen == "nfs" else None,
+            "webdav_port": actual_port if chosen == "webdav" else None,
+            "webdav_url": f"http://127.0.0.1:{actual_port}/" if (chosen == "webdav" and actual_port) else None,
             "serve_only": serve_only,
             "codec": arc.header["codec"],
             "takes": len(arc.subdirs) if arc.subdirs else 1,
@@ -813,11 +1175,51 @@ def run_mount(clip: Path, mountpoint: Path = None, render_pipe_bin: Path = None,
             ready_file.write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt), flush=True)
 
+    if chosen == "winfsp":
+        if serve_only:
+            raise ValueError("--serve-only is not supported with --backend winfsp (use --backend webdav)")
+        _run_winfsp_server(arc, mountpoint, stop_ev, lambda drv: _emit_receipt(drv, None))
+        return
+
+    if chosen == "webdav":
+        srv = WebDavLoopbackServer(("127.0.0.1", port), arc)
+    else:
+        srv = Nfs3LoopbackServer(("127.0.0.1", port), arc)
+
+    actual_port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    mounted = False
+    mounted_win_drive = None
+    try:
+        if not serve_only:
+            if chosen == "webdav":
+                if platform.system() == "Windows":
+                    mounted_win_drive = os_mount_webdav_windows(actual_port, mountpoint)
+                    mounted = True
+                else:
+                    raise RuntimeError(
+                        f"OS mount for --backend webdav is Windows-only; on {platform.system()} use "
+                        "--backend nfs (default) or pass --serve-only to expose the loopback WebDAV URL."
+                    )
+            else:
+                if not mountpoint:
+                    raise ValueError("mountpoint is required unless --serve-only is set")
+                os_mount_nfs(actual_port, mountpoint, show_in_finder=show_in_finder)
+                mounted = True
+
+        actual_mp = mounted_win_drive if mounted_win_drive else (mountpoint.resolve() if mountpoint else None)
+        _emit_receipt(actual_mp, actual_port)
+
         while not stop_ev.is_set():
             time.sleep(0.2)
     finally:
-        if mounted and mountpoint:
-            os_unmount(mountpoint)
+        if mounted:
+            if mounted_win_drive:
+                os_unmount_webdav_windows(mounted_win_drive)
+            elif mountpoint:
+                os_unmount(mountpoint)
         srv.shutdown()
         srv.server_close()
 
@@ -825,7 +1227,9 @@ def run_mount(clip: Path, mountpoint: Path = None, render_pipe_bin: Path = None,
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("clip", type=Path, help="Input .gvid clip OR directory/drive of .gvid takes")
-    p.add_argument("mountpoint", nargs="?", type=Path, help="Directory to mount virtual CinemaDNG folder onto")
+    p.add_argument("mountpoint", nargs="?", type=Path, help="Directory (macOS/Linux) or drive letter like Z: (Windows)")
+    p.add_argument("--backend", choices=("auto", "nfs", "webdav", "winfsp"), default="auto",
+                   help="Virtual filesystem backend: auto (nfs on macOS/Linux; winfsp or webdav on Windows)")
     p.add_argument("--metadata-file", type=Path, help="Optional fallback calibration JSON")
     p.add_argument("--recover", action="store_true", help="Mount verified frame prefix of power-cut .gvid clips")
     p.add_argument("--cfr-sync", dest="cfr_sync", action="store_true", default=None,
@@ -835,7 +1239,7 @@ def main():
     p.add_argument("--show-in-finder", action="store_true", help="Expose volume in macOS Finder without nobrowse")
     p.add_argument("--cache-frames", type=int, default=16, help="Max decoded RAW frames cached in RAM")
     p.add_argument("--port", type=int, default=0, help="Loopback TCP port (0 = auto)")
-    p.add_argument("--serve-only", action="store_true", help="Run loopback NFSv3 server without calling OS mount")
+    p.add_argument("--serve-only", action="store_true", help="Run loopback server without calling OS mount")
     p.add_argument("--ready-file", type=Path, help="Write JSON mount receipt once mounted and ready")
     p.add_argument("--render-pipe-bin", type=Path)
     args = p.parse_args()
@@ -845,6 +1249,7 @@ def main():
         cache_frames=args.cache_frames, port=args.port,
         serve_only=args.serve_only, ready_file=args.ready_file,
         pad_drops=args.cfr_sync, show_in_finder=args.show_in_finder,
+        backend=args.backend,
     )
 
 

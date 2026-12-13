@@ -28,11 +28,17 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
-import gpr_calibrate_sensor
 import gpr_mount
 import raw_media
-import stock_look
 import stock_video
+try:
+    import gpr_calibrate_sensor
+except ImportError:
+    gpr_calibrate_sensor = None
+try:
+    import stock_look
+except ImportError:
+    stock_look = None
 
 
 def find_binary(name: str, explicit: Path = None, hint_bin: Path = None) -> Path:
@@ -284,6 +290,7 @@ def cmd_mount(args):
         ready_file=args.ready_file,
         pad_drops=args.cfr_sync,
         show_in_finder=args.show_in_finder,
+        backend=args.backend,
     )
 
 
@@ -1130,7 +1137,9 @@ def main():
 
     mnt = sub.add_parser("mount", help="Mount a .gvid clip or directory of takes as zero-copy virtual CinemaDNG")
     mnt.add_argument("clip", type=Path, help="Input .gvid clip OR directory/card of .gvid takes")
-    mnt.add_argument("mountpoint", nargs="?", type=Path)
+    mnt.add_argument("mountpoint", nargs="?", type=Path, help="Directory (macOS/Linux) or drive letter like Z: (Windows)")
+    mnt.add_argument("--backend", choices=("auto", "nfs", "webdav", "winfsp"), default="auto",
+                     help="Virtual filesystem backend (default: nfs on macOS/Linux; winfsp or webdav on Windows)")
     mnt.add_argument("--metadata-file", type=Path)
     mnt.add_argument("--recover", action="store_true")
     mnt.add_argument("--cfr-sync", dest="cfr_sync", action="store_true", default=None,
