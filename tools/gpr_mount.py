@@ -1129,8 +1129,11 @@ def run_mount(clip: Path, mountpoint: Path = None, render_pipe_bin: Path = None,
               cache_frames: int = 16, port: int = 0, serve_only: bool = False,
               ready_file: Path = None, pad_drops: bool = None, show_in_finder: bool = False,
               backend: str = "auto"):
-    from gpr_cam import find_binary
-    rp_bin = find_binary("gpr_render_pipe", render_pipe_bin)
+    if render_pipe_bin is not None:
+        rp_bin = Path(render_pipe_bin)
+    else:
+        from gpr_cam import find_binary
+        rp_bin = find_binary("gpr_render_pipe", render_pipe_bin)
     arc = build_virtual_target(
         clip, rp_bin, metadata_file=metadata_file,
         recover=recover, cache_frames=cache_frames, pad_drops=pad_drops,

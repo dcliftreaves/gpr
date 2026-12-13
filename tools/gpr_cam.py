@@ -28,11 +28,17 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
-import gpr_calibrate_sensor
 import gpr_mount
 import raw_media
-import stock_look
 import stock_video
+try:
+    import gpr_calibrate_sensor
+except ImportError:
+    gpr_calibrate_sensor = None
+try:
+    import stock_look
+except ImportError:
+    stock_look = None
 
 
 def find_binary(name: str, explicit: Path = None, hint_bin: Path = None) -> Path:
