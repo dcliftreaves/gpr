@@ -1102,7 +1102,8 @@ static void *star_tetrix_slice_s16(void *arg) {
 
 static void star_tetrix_fwd_s16(const uint16_t *src, uint32_t width, uint32_t pw, uint32_t ph,
                                 uint32_t mask, uint32_t cfa_phase, const int32_t *flut, int32_t z_off,
-                                int16_t *p_gs, int16_t *p_gd, int16_t *p_c0, int16_t *p_c1) {
+                                int16_t *p_gs, int16_t *p_gd, int16_t *p_c0, int16_t *p_c1,
+                                int single_thread) {
     an03_st_slice sl[4];
     for (unsigned i = 0; i < 4U; ++i) {
         sl[i].src = src; sl[i].width = width; sl[i].pw = pw; sl[i].ph = ph;
@@ -1112,7 +1113,7 @@ static void star_tetrix_fwd_s16(const uint16_t *src, uint32_t width, uint32_t pw
         sl[i].y_end   = (ph * (i + 1U)) / 4U;
     }
 #if defined(GPR_AN03_PTHREADS)
-    if ((uint64_t)pw * (uint64_t)ph >= 16384ULL) {
+    if (!single_thread && (uint64_t)pw * (uint64_t)ph >= 16384ULL) {
         pthread_t th[3];
         unsigned sp = 0;
         for (unsigned i = 0; i < 3U; ++i) {
@@ -1528,10 +1529,11 @@ static void *decode_plane_worker(void *arg) {
     return NULL;
 }
 
-int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
-                          uint32_t sample_bits, uint32_t cfa_phase,
-                          const gpr_anscombe_params *params,
-                          uint8_t *out, size_t out_capacity, size_t *out_size) {
+static int an03_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t height,
+                            uint32_t sample_bits, uint32_t cfa_phase,
+                            const gpr_anscombe_params *params,
+                            uint8_t *out, size_t out_capacity, size_t *out_size,
+                            int single_thread) {
     if (!pixels || !params || !out || !out_size || cfa_phase > 3U) return GPR_AN_BAD_ARG;
     if (!valid_dims(width, height, sample_bits) || !params_valid(params, sample_bits)) return GPR_AN_BAD_ARG;
     if (out_capacity <= GPR_BAYER_AN03_HEADER_BYTES + 16U) return GPR_AN_BUFFER_TOO_SMALL;
@@ -1607,7 +1609,8 @@ int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
     if (use_s16) {
         star_tetrix_fwd_s16(pixels, width, pw, ph, mask, cfa_phase, fwd_lut, z_offset,
                             (int16_t *)tasks[0].plane_buf, (int16_t *)tasks[1].plane_buf,
-                            (int16_t *)tasks[2].plane_buf, (int16_t *)tasks[3].plane_buf);
+                            (int16_t *)tasks[2].plane_buf, (int16_t *)tasks[3].plane_buf,
+                            single_thread);
     } else {
         star_tetrix_fwd_s32(pixels, width, pw, ph, mask, cfa_phase, fwd_lut, z_offset,
                             (int32_t *)tasks[0].plane_buf, (int32_t *)tasks[1].plane_buf,
@@ -1615,7 +1618,11 @@ int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
     }
     if (fwd_lut != stack_fwd_lut) free(fwd_lut);
 
-    run_4_planes(tasks, encode_plane_worker);
+    if (single_thread) {
+        for (unsigned c = 0; c < 4; ++c) encode_plane_worker(&tasks[c]);
+    } else {
+        run_4_planes(tasks, encode_plane_worker);
+    }
     release_ws(ws_base, ws_cached);
 
     size_t total_payload = 0;
@@ -1658,6 +1665,20 @@ int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
 
     *out_size = GPR_BAYER_AN03_HEADER_BYTES + total_payload;
     return GPR_AN_OK;
+}
+
+int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
+                          uint32_t sample_bits, uint32_t cfa_phase,
+                          const gpr_anscombe_params *params,
+                          uint8_t *out, size_t out_capacity, size_t *out_size) {
+    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, params, out, out_capacity, out_size, 0);
+}
+
+int gpr_bayer_an03_encode_st(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, uint32_t cfa_phase,
+                             const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size) {
+    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, params, out, out_capacity, out_size, 1);
 }
 
 int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,

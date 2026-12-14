@@ -1252,7 +1252,7 @@ def main():
     ing = sub.add_parser("ingest", help="Batch-ingest a CinemaDNG (.dng folder) into a single calibrated .gvid clip")
     ing.add_argument("dng_dir", type=Path, help="Folder containing CinemaDNG .dng sequence")
     ing.add_argument("--output", type=Path, required=True)
-    ing.add_argument("--codec", choices=("an03", "an02", "an01", "bl01", "vc5"), default="an02")
+    ing.add_argument("--codec", choices=("an03", "an02", "an01", "bl01", "vc5"), default="an03")
     ing.add_argument("--quality", type=int, choices=range(6), default=4)
     ing.add_argument("--fps", type=int, default=24)
     ing.add_argument("--max-frames", type=int, default=0, help="Optional limit on number of frames to ingest (0 = all)")

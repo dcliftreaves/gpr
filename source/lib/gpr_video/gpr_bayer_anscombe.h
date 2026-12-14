@@ -67,6 +67,11 @@ int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
                           uint32_t sample_bits, const gpr_anscombe_params *params,
                           uint8_t *out, size_t out_capacity, size_t *out_size);
 
+/* Single-threaded variant for frame-level multi-worker pipelines (zero internal thread spawning). */
+int gpr_bayer_an02_encode_st(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size);
+
 int gpr_bayer_an02_decode(const uint8_t *in, size_t in_size,
                           uint16_t *out_pixels, uint32_t expected_width,
                           uint32_t expected_height, uint32_t expected_sample_bits);
@@ -89,6 +94,12 @@ int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
                           uint32_t sample_bits, uint32_t cfa_phase,
                           const gpr_anscombe_params *params,
                           uint8_t *out, size_t out_capacity, size_t *out_size);
+
+/* Single-threaded variant for frame-level multi-worker pipelines (zero internal thread spawning). */
+int gpr_bayer_an03_encode_st(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, uint32_t cfa_phase,
+                             const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size);
 
 int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
                           uint16_t *out_pixels, uint32_t expected_width,
