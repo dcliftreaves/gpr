@@ -44,6 +44,7 @@ public:
             low[i] = (char)std::tolower((unsigned char)low[i]);
         }
         if (low == "an02") { std::memcpy(out4, "AN02", 4); return true; }
+        if (low == "an03") { std::memcpy(out4, "AN03", 4); return true; }
         if (low == "an01") { std::memcpy(out4, "AN01", 4); return true; }
         if (low == "bl01") { std::memcpy(out4, "BL01", 4); return true; }
         if (low == "vc5")  { std::memcpy(out4, "VC5\0", 4); return true; }
@@ -72,7 +73,7 @@ public:
               uint32_t width, uint32_t height,
               const char cfa[4],
               uint32_t fps_num = 24, uint32_t fps_den = 1,
-              const std::string &codec = "an02",
+              const std::string &codec = "an03",
               uint32_t sample_bits = 12,
               uint32_t queue_depth = 12,
               uint32_t vc5_quality = 3,

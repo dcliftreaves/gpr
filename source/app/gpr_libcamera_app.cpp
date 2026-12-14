@@ -773,7 +773,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;color:#fff;font
     <div class="pill" id="pIso" onclick="toggleDrawer('iso')"><span class="k">ISO</span><span class="v" id="vIso">100</span></div>
     <div class="pill" id="pWb" onclick="toggleDrawer('wb')"><span class="k">WB</span><span class="v" id="vWb">5000K</span></div>
     <div class="pill" id="pLens" onclick="toggleDrawer('lens')"><span class="k">LENS</span><span class="v" id="vLens">16mm f/1.4</span></div>
-    <div class="pill" id="pCodec" onclick="toggleDrawer('codec')"><span class="k">RAW</span><span class="v" id="vCodec">AN02</span></div>
+    <div class="pill" id="pCodec" onclick="toggleDrawer('codec')"><span class="k">RAW</span><span class="v" id="vCodec">AN03</span></div>
     <div class="spacer"></div>
     <div class="tc" id="vTc">00:00:00:00</div>
     <div class="ssd" id="vSsd">-- GB<br>--m</div>
@@ -920,8 +920,8 @@ function renderDrawer(){
       <div class="dnote">Applies calibrated distortion, shading &amp; optical sharpness in post (RAW untouched).</div>`;
   }else if(activeDrawer==='codec'){
     t.textContent='GVID RAW CODEC';
-    const cur=(state.codec||'an02').toLowerCase();
-    b.innerHTML=`<div class="drow">${[['AN02','an02'],['AN01','an01'],['BL01','bl01'],['VC-5','vc5']].map(([l,c])=>`<button class="opt ${cur===c?'act':''}" onclick="ctrl('codec','${c}');toggleDrawer('')">${l}</button>`).join('')}</div>`;
+    const cur=(state.codec||'an03').toLowerCase();
+    b.innerHTML=`<div class="drow">${[['AN03','an03'],['AN02','an02'],['AN01','an01'],['BL01','bl01'],['VC-5','vc5']].map(([l,c])=>`<button class="opt ${cur===c?'act':''}" onclick="ctrl('codec','${c}');toggleDrawer('')">${l}</button>`).join('')}</div>`;
   }else if(activeDrawer==='look'){
     t.textContent='FILM SIMULATION PACKS (EMBEDDED IN .GVID · RAW UNTOUCHED)';
     b.innerHTML=`<div class="drow" style="margin-bottom:8px"><button class="opt ${lookBypass?'act':''}" onclick="lookBypass=!lookBypass;applyLookCss();renderDrawer()">${lookBypass?'A/B: BYPASSED (TAP TO ENABLE)':'A/B: LUT ACTIVE (TAP TO BYPASS)'}</button></div>
@@ -1129,7 +1129,7 @@ async function poll(){
     document.getElementById('vIso').textContent=Math.round((state.analogue_gain||1)*100);
     document.getElementById('vWb').textContent=`${state.colour_temperature_k||5000}K`;
     document.getElementById('vLens').textContent=state.lens||'16mm f/1.4';
-    document.getElementById('vCodec').textContent=state.codec||'AN02';
+    document.getElementById('vCodec').textContent=state.codec||'AN03';
     const f=state.recorded_frames||0, fps=state.fps||24;
     const hh=String(Math.floor(f/(fps*3600))).padStart(2,'0'), mm=String(Math.floor(f/(fps*60))%60).padStart(2,'0'), ss=String(Math.floor(f/fps)%60).padStart(2,'0'), ff=String(f%fps).padStart(2,'0');
     const tc=document.getElementById('vTc'); tc.textContent=`${hh}:${mm}:${ss}:${ff}`; tc.classList.toggle('rec',!!state.recording);
@@ -1609,7 +1609,7 @@ int main(int argc, char **argv) {
 
     const char *output_path = nullptr;
     const char *output_dir = nullptr;
-    const char *codec_arg = "an01";
+    const char *codec_arg = "an03";
     const char *clip_meta_path = nullptr;
     const char *camera_profile_path = nullptr;
     const char *audio_device = "";
@@ -1656,7 +1656,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--help")) {
             std::printf(
                 "usage: gpr_libcamera_app (--output clip.gvid | --live --output-dir /mnt/ssd/takes --http-port 8080)\n"
-                "  [--codec an02|an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
+                "  [--codec an03|an02|an01|vc5|bl01] [--width W --height H] [--frames 120] [--warmup-frames 15]\n"
                 "  [--fps 24] [--quality 3] [--queue 12] [--shutter-us 0] [--gain 0.0]\n"
                 "  [--camera-profile imx477_16mm_profile.json] [--cinepi-redis 127.0.0.1:6379]\n"
                 "  [--step-sigma 0.50] [--no-lens-shading] [--audio-device plughw:1,0] [--prefer-16bit]\n");
@@ -1668,13 +1668,14 @@ int main(int argc, char **argv) {
         if (s == "bl01" || s == "BL01") { std::memcpy(out4, "BL01", 4); return true; }
         if (s == "an01" || s == "AN01") { std::memcpy(out4, "AN01", 4); return true; }
         if (s == "an02" || s == "AN02") { std::memcpy(out4, "AN02", 4); return true; }
+        if (s == "an03" || s == "AN03") { std::memcpy(out4, "AN03", 4); return true; }
         if (s == "vc5"  || s == "VC5")  { std::memcpy(out4, "VC5\0", 4); return true; }
         return false;
     };
 
     char initial_codec[4]{};
     if (!parse_codec(codec_arg, initial_codec)) {
-        std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, an02, or bl01)\n", codec_arg);
+        std::fprintf(stderr, "gpr_libcamera_app: unsupported --codec %s (use vc5, an01, an02, an03, or bl01)\n", codec_arg);
         return 1;
     }
     if (live_daemon && http_port == 0) http_port = 8080;
@@ -2273,7 +2274,7 @@ int main(int argc, char **argv) {
                                 }
                                 std::string probe_dir = live_daemon ? std::string(output_dir) : std::string(output_path);
                                 uint64_t free_b = query_disk_free_bytes(probe_dir);
-                                double bps_est = (cstr == "VC5" || cstr == "AN02") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50);
+                                double bps_est = (cstr == "AN03") ? 1.35 : ((cstr == "VC5" || cstr == "AN02") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50));
                                 double bytes_per_sec = ((double)raw_width * raw_height * bps_est / 8.0) * live_fps;
                                 double est_min = (bytes_per_sec > 1.0) ? ((double)free_b / bytes_per_sec / 60.0) : 0.0;
 

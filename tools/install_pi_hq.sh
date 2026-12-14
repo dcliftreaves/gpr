@@ -10,7 +10,7 @@ PREFIX="/usr/local"
 BUILD_DIR="${REPO_ROOT}/build-pi-cam"
 TAKES_DIR="/mnt/ssd/takes"
 PORT="8080"
-CODEC="an02"
+CODEC="an03"
 CINEPI_REDIS=""
 INSTALL_DEPS=1
 ENABLE_SERVICE=1
@@ -31,7 +31,7 @@ Options:
   --build-dir DIR       CMake build directory (default: ${BUILD_DIR})
   --takes-dir DIR       Recorded takes directory for live service (default: ${TAKES_DIR})
   --port PORT           HTTP Cinema HUD port (default: ${PORT})
-  --codec CODEC         Default live RAW codec: an02|an01|bl01|vc5 (default: ${CODEC})
+  --codec CODEC         Default live RAW codec: an03|an02|an01|bl01|vc5 (default: ${CODEC})
   --cinepi-redis HOST   Optional CinePi Redis endpoint (e.g. 127.0.0.1:6379)
   --build-deb           Also generate a Debian .deb package via CPack
   --no-deps             Skip apt-get dependency installation

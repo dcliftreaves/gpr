@@ -35,20 +35,20 @@ cmake --build --preset raw-video-sdk --config Release -j4
 # 1. Pack an existing CinemaDNG folder into ONE calibrated, crash-proof .gvid file
 #    (Windows users can also drag-and-drop the folder onto tools/Ingest_CinemaDNG_to_GVID.bat)
 python3 tools/gpr_cam.py ingest /path/to/CINEPI_CLIP_FOLDER \
-  --output clip_an02.gvid --codec an02 --step-sigma 0.75
+  --output clip_an03.gvid --codec an03 --step-sigma 0.75
 
 # 2. Render a calibrated Filmic (or ARRI LogC3) 10-bit master directly for DaVinci Resolve / Kdenlive
 #    (Auto-uses Apple Silicon VideoToolbox ProRes on macOS; use --encoder dnxhr for Windows/Linux Resolve & Kdenlive,
 #     or drag-and-drop any .gvid onto tools/Convert_GVID_to_Edit.bat on Windows!)
-python3 tools/gpr_cam.py render clip_an02.gvid --output clip_filmic.mov
-python3 tools/gpr_cam.py render clip_an02.gvid --output clip_dnxhr.mov  --encoder dnxhr
-python3 tools/gpr_cam.py render clip_an02.gvid --output clip_logc.mov   --transfer logc
+python3 tools/gpr_cam.py render clip_an03.gvid --output clip_filmic.mov
+python3 tools/gpr_cam.py render clip_an03.gvid --output clip_dnxhr.mov  --encoder dnxhr
+python3 tools/gpr_cam.py render clip_an03.gvid --output clip_logc.mov   --transfer logc
 
 # 3. Or mount the .gvid instantly as zero-copy Virtual CinemaDNG (no disk extraction!)
 #    macOS/Linux (built-in loopback NFSv3):
-python3 tools/gpr_cam.py mount clip_an02.gvid /tmp/Resolve_Reel --cfr-sync
+python3 tools/gpr_cam.py mount clip_an03.gvid /tmp/Resolve_Reel --cfr-sync
 #    Windows (built-in WebDAV loopback or WinFsp native drive, OR drag-and-drop onto tools/Mount_GVID_Virtual_CinemaDNG.bat):
-python tools/gpr_cam.py mount clip_an02.gvid Z: --backend auto --cfr-sync
+python tools/gpr_cam.py mount clip_an03.gvid Z: --backend auto --cfr-sync
 ```
 
 ### Measured Results on Official CinePi 4K Footage (`3872×2180`, 24 fps)
