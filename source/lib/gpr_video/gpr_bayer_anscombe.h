@@ -71,6 +71,29 @@ int gpr_bayer_an02_decode(const uint8_t *in, size_t in_size,
                           uint16_t *out_pixels, uint32_t expected_width,
                           uint32_t expected_height, uint32_t expected_sample_bits);
 
+/* Next-gen Star-Tetrix 4:4:4 + 2x2 Quad-Coded Wavelet-Anscombe Bayer codec (GVID FourCC "AN03").
+ *
+ * Applies the Generalized Anscombe variance-stabilizing transform, reversible site-aligned
+ * 4:4:4 green-average subtraction (GS, GD, RG_site, BG_site) with exact analytical noise-floor
+ * scaling per plane, ARM NEON int16 3-level 5/3 LeGall lifting, and HTJ2K-style 2x2 quad
+ * significance-mask + Golomb-Rice entropy coding.
+ *
+ * cfa_phase: 0=RGGB, 1=GBRG, 2=GRBG, 3=BGGR.
+ */
+#define GPR_BAYER_AN03_MAGIC "AN03"
+#define GPR_BAYER_AN03_HEADER_BYTES 64
+
+size_t gpr_bayer_an03_max_bytes(uint32_t width, uint32_t height, uint32_t sample_bits);
+
+int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
+                          uint32_t sample_bits, uint32_t cfa_phase,
+                          const gpr_anscombe_params *params,
+                          uint8_t *out, size_t out_capacity, size_t *out_size);
+
+int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
+                          uint16_t *out_pixels, uint32_t expected_width,
+                          uint32_t expected_height, uint32_t expected_sample_bits);
+
 #ifdef __cplusplus
 }
 #endif

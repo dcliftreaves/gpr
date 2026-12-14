@@ -115,7 +115,7 @@ def cmd_record(args):
                 cmd += ["--noise-alpha", args.noise_alpha]
             if getattr(args, "noise_read_sigma", None) is not None:
                 cmd += ["--noise-read-sigma", args.noise_read_sigma]
-            if args.codec in ("an01", "an02") and getattr(args, "step_sigma", None) is not None:
+            if args.codec in ("an01", "an02", "an03") and getattr(args, "step_sigma", None) is not None:
                 cmd += ["--step-sigma", args.step_sigma]
             if args.paced:
                 cmd.append("--paced")
@@ -963,7 +963,7 @@ def cmd_ingest(args):
     # Estimate empirical single-frame temporal noise sigma from frames 0 & 1 if auto-noise enabled
     read_sigma = args.noise_read_sigma
     noise_alpha = args.noise_alpha
-    if args.codec in ("an01", "an02") and read_sigma is None and not args.no_auto_noise and len(dng_files) >= 2:
+    if args.codec in ("an01", "an02", "an03") and read_sigma is None and not args.no_auto_noise and len(dng_files) >= 2:
         a0 = np.where(arr0 > max_code, 0, arr0).astype(np.float64)
         arr1, _ = _read_dng_bayer_and_tags(dng_files[1])
         a1 = np.where(arr1 > max_code, 0, arr1).astype(np.float64)
@@ -1004,7 +1004,7 @@ def cmd_ingest(args):
             "--source-metadata", str(meta_path),
             "--clip-metadata", str(clip_meta_path),
         ]
-        if args.codec in ("an01", "an02"):
+        if args.codec in ("an01", "an02", "an03"):
             cmd += [
                 "--black-level", str(max(0, int(round(black_level)))),
                 "--white-level", str(max(1, int(round(white_level)))),
@@ -1054,7 +1054,7 @@ def cmd_ingest(args):
         "output_gvid_bytes": out_bytes,
         "compression_ratio_vs_dng": round(in_bytes / max(1, out_bytes), 3),
         "output_mb_s_at_fps": round((out_bytes / len(dng_files)) * args.fps / 1e6, 2),
-        "step_sigma": float(args.step_sigma) if args.codec in ("an01", "an02") else None,
+        "step_sigma": float(args.step_sigma) if args.codec in ("an01", "an02", "an03") else None,
         "read_sigma_adu": round(float(read_sigma), 3) if read_sigma is not None else None,
         "elapsed_s": round(elapsed, 3),
     }, indent=2))
@@ -1066,7 +1066,7 @@ def main():
 
     r = sub.add_parser("record", help="Record a single-file .gvid clip (libcamera or RAW fixture)")
     r.add_argument("--output", type=Path, required=True)
-    r.add_argument("--codec", choices=("vc5", "an01", "an02", "bl01"), default="an01")
+    r.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an01")
     r.add_argument("--quality", type=int, choices=range(6), default=3)
     r.add_argument("--frames", type=int, default=120)
     r.add_argument("--warmup-frames", type=int, default=15)
@@ -1100,7 +1100,7 @@ def main():
     lv = sub.add_parser("live", help="Launch live browser cinema viewfinder (focus peaking, zebras, multi-take REC)")
     lv.add_argument("--out-dir", type=Path, required=True, help="Directory where recorded takes will be saved")
     lv.add_argument("--port", type=int, default=8080, help="HTTP port for browser HUD (default 8080)")
-    lv.add_argument("--codec", choices=("vc5", "an01", "an02", "bl01"), default="an01")
+    lv.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an01")
     lv.add_argument("--quality", type=int, choices=range(6), default=3)
     lv.add_argument("--fps", type=int, default=24)
     lv.add_argument("--queue", type=int, default=12)
@@ -1252,7 +1252,7 @@ def main():
     ing = sub.add_parser("ingest", help="Batch-ingest a CinemaDNG (.dng folder) into a single calibrated .gvid clip")
     ing.add_argument("dng_dir", type=Path, help="Folder containing CinemaDNG .dng sequence")
     ing.add_argument("--output", type=Path, required=True)
-    ing.add_argument("--codec", choices=("an02", "an01", "bl01", "vc5"), default="an02")
+    ing.add_argument("--codec", choices=("an03", "an02", "an01", "bl01", "vc5"), default="an02")
     ing.add_argument("--quality", type=int, choices=range(6), default=4)
     ing.add_argument("--fps", type=int, default=24)
     ing.add_argument("--max-frames", type=int, default=0, help="Optional limit on number of frames to ingest (0 = all)")

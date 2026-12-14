@@ -283,6 +283,10 @@ static bool decode_frame_payload(const uint8_t *data, size_t size,
                                  std::vector<uint16_t> *out_pixels) {
     const size_t n_px = (size_t)width * height;
     out_pixels->resize(n_px);
+    if (size >= 4 && std::memcmp(data, GPR_BAYER_AN03_MAGIC, 4) == 0) {
+        return gpr_bayer_an03_decode(data, size, out_pixels->data(),
+                                     width, height, sample_bits) == GPR_AN_OK;
+    }
     if (size >= 4 && std::memcmp(data, GPR_BAYER_AN02_MAGIC, 4) == 0) {
         return gpr_bayer_an02_decode(data, size, out_pixels->data(),
                                      width, height, sample_bits) == GPR_AN_OK;
