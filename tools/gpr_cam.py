@@ -1066,7 +1066,7 @@ def main():
 
     r = sub.add_parser("record", help="Record a single-file .gvid clip (libcamera or RAW fixture)")
     r.add_argument("--output", type=Path, required=True)
-    r.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an01")
+    r.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an03")
     r.add_argument("--quality", type=int, choices=range(6), default=3)
     r.add_argument("--frames", type=int, default=120)
     r.add_argument("--warmup-frames", type=int, default=15)
@@ -1100,7 +1100,7 @@ def main():
     lv = sub.add_parser("live", help="Launch live browser cinema viewfinder (focus peaking, zebras, multi-take REC)")
     lv.add_argument("--out-dir", type=Path, required=True, help="Directory where recorded takes will be saved")
     lv.add_argument("--port", type=int, default=8080, help="HTTP port for browser HUD (default 8080)")
-    lv.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an01")
+    lv.add_argument("--codec", choices=("vc5", "an01", "an02", "an03", "bl01"), default="an03")
     lv.add_argument("--quality", type=int, choices=range(6), default=3)
     lv.add_argument("--fps", type=int, default=24)
     lv.add_argument("--queue", type=int, default=12)
