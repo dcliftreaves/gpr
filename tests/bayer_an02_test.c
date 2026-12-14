@@ -139,12 +139,56 @@ static void test_photon_noise_compression_and_unbiased_denoise(void) {
     free(clean); free(noisy); free(rec02); free(buf01); free(buf02);
 }
 
+static void test_an03_star_tetrix_all_cfa_and_corruption(void) {
+    const uint32_t w = 130, h = 98, bits = 12;
+    const size_t n = (size_t)w * h;
+    uint16_t *src = (uint16_t *)malloc(n * sizeof(uint16_t));
+    uint16_t *dst = (uint16_t *)malloc(n * sizeof(uint16_t));
+    size_t cap = gpr_bayer_an03_max_bytes(w, h, bits);
+    uint8_t *coded = (uint8_t *)malloc(cap);
+    REQUIRE(src && dst && coded);
+
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t base = 320U + (uint32_t)((y * 2200ULL) / h) + (uint32_t)((x * 900ULL) / w);
+            uint32_t tint = (((y & 1U) == 0U && (x & 1U) == 0U) ? 80U : 0U);
+            src[(size_t)y * w + x] = (uint16_t)((base + tint) & 4095U);
+        }
+    }
+
+    gpr_anscombe_params p;
+    gpr_anscombe_default_params(bits, &p);
+    p.step_sigma = 0.75f;
+
+    for (uint32_t cfa = 0; cfa < 4U; ++cfa) {
+        size_t sz = 0;
+        REQUIRE(gpr_bayer_an03_encode(src, w, h, bits, cfa, &p, coded, cap, &sz) == GPR_AN_OK);
+        REQUIRE(sz > GPR_BAYER_AN03_HEADER_BYTES && memcmp(coded, GPR_BAYER_AN03_MAGIC, 4) == 0);
+        REQUIRE(gpr_bayer_an03_decode(coded, sz, dst, w, h, bits) == GPR_AN_OK);
+        double mse = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double d = (double)dst[i] - (double)src[i];
+            mse += d * d;
+        }
+        double rmse = sqrt(mse / (double)n);
+        REQUIRE(rmse < 12.0);
+        /* Verify CRC corruption rejection */
+        coded[sz - 1] ^= 0x55U;
+        REQUIRE(gpr_bayer_an03_decode(coded, sz, dst, w, h, bits) == GPR_AN_CORRUPT);
+        coded[sz - 1] ^= 0x55U;
+        REQUIRE(gpr_bayer_an03_decode(coded, sz - 1, dst, w, h, bits) == GPR_AN_CORRUPT);
+    }
+
+    free(src); free(dst); free(coded);
+}
+
 int main(void) {
     test_domain_and_odd_subbands(16, 12, 12);     /* tiny 1-level / 2-level geometry */
     test_domain_and_odd_subbands(130, 98, 12);    /* odd pw=65, ph=49 at level 1 */
     test_domain_and_odd_subbands(128, 96, 14);
     test_domain_and_odd_subbands(254, 190, 16);   /* odd 16-bit geometry */
     test_photon_noise_compression_and_unbiased_denoise();
-    puts("PASS: bayer_an02 Wavelet-Anscombe compression, zero-bias Makitalo-Foi inverse, odd subbands, and corruption checks");
+    test_an03_star_tetrix_all_cfa_and_corruption();
+    puts("PASS: bayer_an02 + bayer_an03 Star-Tetrix Quad compression, zero-bias Makitalo-Foi inverse, odd subbands, and corruption checks");
     return 0;
 }
