@@ -687,11 +687,27 @@ public struct CinemaMonitorView: View {
 
         case .codec:
             drawerShell(title: "GVID RAW CODEC") {
-                HStack(spacing: 8) {
-                    ForEach([("AN03", "an03"), ("AN02", "an02"), ("AN01", "an01"), ("BL01", "bl01"), ("VC-5", "vc5")], id: \.0) { lbl, code in
-                        pillChoice(lbl, selected: cam.status?.codec.lowercased() == code) {
-                            cam.sendControl([("codec", code)])
-                            activeDrawer = .none
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach([("AN03", "an03"), ("AN02", "an02"), ("AN01", "an01"), ("BL01", "bl01"), ("VC-5", "vc5")], id: \.0) { lbl, code in
+                            pillChoice(lbl, selected: cam.status?.codec.lowercased() == code) {
+                                cam.sendControl([("codec", code)])
+                                activeDrawer = .none
+                            }
+                        }
+                    }
+                    if (cam.status?.codec.lowercased() ?? "an03") == "an03" {
+                        Text("AN03 CHROMA / RATIO (CAQ)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        HStack(spacing: 8) {
+                            let curCaq = (cam.status?.caq ?? "off").lowercased()
+                            ForEach([("4:4:4 (OFF)", "off"), ("MED (~10:1)", "medium"), ("4:2:0 (~13:1)", "high")], id: \.0) { lbl, mode in
+                                pillChoice(lbl, selected: curCaq == mode) {
+                                    cam.sendControl([("caq", mode)])
+                                    activeDrawer = .none
+                                }
+                            }
                         }
                     }
                 }

@@ -280,6 +280,133 @@ def cmd_export(args):
     print(res.stdout, end="")
 
 
+def _write_lossy_anscombe_dng(out_path: Path, u8_mosaic, inv_lut_u16, cfa_pattern: bytes,
+                              black: int, white: int, jpeg_bytes: bytes):
+    """Write a standard DNG 1.4 Lossy JPEG Bayer file with Tag 50712 LinearizationTable."""
+    h, w = u8_mosaic.shape
+    # Minimal standard TIFF/DNG IFD (sorted strictly by tag ID)
+    entries = [
+        (254, 4, 1, 0),                        # NewSubfileType = full-res
+        (256, 4, 1, w),                        # ImageWidth
+        (257, 4, 1, h),                        # ImageLength
+        (258, 3, 1, 8),                        # BitsPerSample = 8
+        (259, 3, 1, 7),                        # Compression = 7 (JPEG)
+        (262, 3, 1, 32803),                    # Photometric = CFA
+        (273, 4, 1, 0),                        # StripOffsets (patched below)
+        (277, 3, 1, 1),                        # SamplesPerPixel
+        (278, 4, 1, h),                        # RowsPerStrip
+        (279, 4, 1, len(jpeg_bytes)),          # StripByteCounts
+        (33421, 3, 2, struct.pack("<HH", 2, 2)),     # CFARepeatPatternDim
+        (33422, 1, 4, cfa_pattern),                  # CFAPattern
+        (50706, 1, 4, bytes([1, 4, 0, 0])),          # DNGVersion 1.4.0.0
+        (50707, 1, 4, bytes([1, 4, 0, 0])),          # DNGBackwardVersion
+        (50712, 3, 256, struct.pack("<256H", *[int(v) for v in inv_lut_u16])),  # LinearizationTable
+        (50714, 3, 1, int(black)),             # BlackLevel
+        (50717, 3, 1, int(white)),             # WhiteLevel
+    ]
+    ifd_offset = 8
+    ifd_size = 2 + len(entries) * 12 + 4
+    data_offset = ifd_offset + ifd_size
+    extra_blobs = []
+    ifd_rows = []
+    cur_off = data_offset
+    strip_idx = -1
+    for idx, (tag, typ, cnt, val) in enumerate(entries):
+        if tag == 273:
+            strip_idx = idx
+            ifd_rows.append(struct.pack("<HHII", tag, typ, cnt, 0))
+            continue
+        if isinstance(val, (bytes, bytearray)):
+            if len(val) <= 4:
+                raw4 = val.ljust(4, b"\x00")
+                ifd_rows.append(struct.pack("<HHI4s", tag, typ, cnt, raw4))
+            else:
+                ifd_rows.append(struct.pack("<HHII", tag, typ, cnt, cur_off))
+                extra_blobs.append(val)
+                cur_off += len(val)
+        else:
+            ifd_rows.append(struct.pack("<HHII", tag, typ, cnt, int(val)))
+    # Patch StripOffsets right after extra blobs
+    ifd_rows[strip_idx] = struct.pack("<HHII", 273, 4, 1, cur_off)
+    buf = bytearray()
+    buf += b"II" + struct.pack("<HI", 42, ifd_offset)
+    buf += struct.pack("<H", len(entries))
+    for r in ifd_rows:
+        buf += r
+    buf += struct.pack("<I", 0)
+    for blob in extra_blobs:
+        buf += blob
+    buf += jpeg_bytes
+    out_path.write_bytes(buf)
+
+
+def cmd_export_lossy_dng(args):
+    """Export .gvid frames to compact 8-bit Lossy Anscombe DNG (Tag 50712) for native Resolve decode."""
+    import io
+    import numpy as np
+    try:
+        from PIL import Image
+    except ImportError:
+        sys.exit("ERROR: Pillow is required for export-lossy-dng (pip install pillow)")
+
+    decoder = find_binary("stock_video", args.decoder_bin)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    cfa_map = {"RGGB": bytes([0, 1, 1, 2]), "GRBG": bytes([1, 0, 2, 1]),
+               "GBRG": bytes([1, 2, 0, 1]), "BGGR": bytes([2, 1, 1, 0])}
+
+    with tempfile.TemporaryDirectory(prefix="gpr_lossy_dng_") as td:
+        tmp_dir = Path(td) / "extract"
+        run([
+            sys.executable, TOOLS_DIR / "stock_video.py", "extract", args.clip,
+            "--decoder", decoder, "--out-dir", tmp_dir, "--editable", "dng",
+        ])
+        with args.clip.open("rb") as f:
+            hdr = stock_video.read_header(f)
+        w, h = int(hdr["width"]), int(hdr["height"])
+        bits = int(hdr["sample_bits"])
+        cfa_bytes = cfa_map.get(hdr.get("cfa", "RGGB"), bytes([0, 1, 1, 2]))
+        white = (1 << bits) - 1 if bits < 16 else 65535
+        black = 256 if bits == 12 else 0
+        alpha = max(1e-4, float(args.alpha))
+        rsig = max(0.25, float(args.read_sigma))
+        c = 0.375 * alpha * alpha + rsig * rsig
+        x_max = float(max(1, white - black))
+        z0 = (2.0 / alpha) * math.sqrt(c)
+        z1 = (2.0 / alpha) * math.sqrt(alpha * x_max + c)
+        x_arr = np.maximum(0.0, np.arange(white + 1, dtype=np.float64) - black)
+        fwd_lut = np.clip(np.rint(255.0 * (((2.0 / alpha) * np.sqrt(alpha * x_arr + c)) - z0) / (z1 - z0)), 0, 255).astype(np.uint8)
+        q_arr = np.arange(256, dtype=np.float64) / 255.0
+        zq = z0 + q_arr * (z1 - z0)
+        xq = np.maximum(0.0, ((0.5 * alpha * zq) ** 2 - c) / alpha)
+        inv_lut = np.clip(np.rint(black + xq), black, white).astype(np.uint16)
+        inv_lut[0], inv_lut[255] = black, white
+
+        src_dngs = sorted(tmp_dir.glob("*.dng"))
+        if args.max_frames and args.max_frames > 0:
+            src_dngs = src_dngs[:args.max_frames]
+        total_out = 0
+        for idx, dpath in enumerate(src_dngs):
+            raw_bytes = dpath.read_bytes()
+            pix = np.frombuffer(raw_bytes[-(w * h * 2):], dtype="<u2").reshape((h, w))
+            u8 = fwd_lut[np.clip(pix, 0, white)]
+            jbuf = io.BytesIO()
+            Image.fromarray(u8, mode="L").save(jbuf, format="JPEG", quality=int(args.quality))
+            jbytes = jbuf.getvalue()
+            out_dng = args.out_dir / f"{args.clip.stem}_{idx:06d}.dng"
+            _write_lossy_anscombe_dng(out_dng, u8, inv_lut, cfa_bytes, black, white, jbytes)
+            total_out += out_dng.stat().st_size
+
+    print(json.dumps({
+        "schema": "gpr.export_lossy_dng.v1",
+        "clip": str(args.clip),
+        "out_dir": str(args.out_dir),
+        "frames": len(src_dngs),
+        "quality": int(args.quality),
+        "total_mb": round(total_out / 1e6, 2),
+        "avg_kb_per_frame": round((total_out / max(1, len(src_dngs))) / 1024.0, 1),
+    }, indent=2))
+
+
 def cmd_mount(args):
     gpr_mount.run_mount(
         args.clip, args.mountpoint,
@@ -1140,6 +1267,16 @@ def main():
     e.add_argument("--recover", action="store_true")
     e.add_argument("--decoder-bin", type=Path)
 
+    el = sub.add_parser("export-lossy-dng",
+                        help="Native NLE fallback: export .gvid frames as compact 8-bit Lossy Anscombe DNG (Tag 50712) readable natively in DaVinci Resolve")
+    el.add_argument("clip", type=Path)
+    el.add_argument("--out-dir", type=Path, required=True)
+    el.add_argument("--quality", type=int, default=88, help="JPEG DCT quality (default 88)")
+    el.add_argument("--alpha", type=float, default=0.105, help="Anscombe shot-noise gain alpha (default 0.105)")
+    el.add_argument("--read-sigma", type=float, default=1.22, help="Anscombe read noise sigma in ADU (default 1.22)")
+    el.add_argument("--max-frames", type=int, default=0, help="Optional limit on frames to export (0 = all)")
+    el.add_argument("--decoder-bin", type=Path)
+
     mnt = sub.add_parser("mount", help="Mount a .gvid clip or directory of takes as zero-copy virtual CinemaDNG")
     mnt.add_argument("clip", type=Path, help="Input .gvid clip OR directory/card of .gvid takes")
     mnt.add_argument("mountpoint", nargs="?", type=Path, help="Directory (macOS/Linux) or drive letter like Z: (Windows)")
@@ -1170,6 +1307,8 @@ def main():
                      help="Demosaic algorithm: 'ha' (Hamilton-Adams edge-directed, default) or 'bilinear'")
     ren.add_argument("--transfer", choices=("auto", "filmic", "logc", "rec709"), default="auto",
                      help="Highlight transfer curve: 'auto' (honors embedded .gvid look, defaults to filmic), 'filmic', 'logc' (ARRI LogC3), or 'rec709'")
+    ren.add_argument("--quick-edit", action="store_true",
+                     help="1-click ready-to-edit output: forces smooth Filmic highlight recovery + embedded Film Pack into 10-bit ProRes/DNxHR HQX")
     ren.add_argument("--highlight-recovery", choices=("auto", "on", "off"), default="auto",
                      help="Reconstruct single-channel clipped highlights toward neutral white (default 'auto': on for filmic/logc)")
     ren.add_argument("--temporal-denoise", choices=("off", "3f", "5f"), default="off",
@@ -1270,6 +1409,9 @@ def main():
     ing.add_argument("--capture-bin", type=Path)
 
     args = p.parse_args()
+    if args.cmd == "render" and getattr(args, "quick_edit", False):
+        args.transfer = "filmic"
+        args.highlight_recovery = "on"
     {
         "record": cmd_record,
         "live": cmd_live,
@@ -1277,6 +1419,7 @@ def main():
         "inspect": cmd_inspect,
         "recover": cmd_recover,
         "export": cmd_export,
+        "export-lossy-dng": cmd_export_lossy_dng,
         "mount": cmd_mount,
         "render": cmd_render,
         "calibrate": cmd_calibrate,

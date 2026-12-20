@@ -4,6 +4,7 @@ import Foundation
 public struct CameraStatus: Codable, Equatable, Sendable {
     public var recording: Bool
     public var codec: String
+    public var caq: String?
     public var currentClip: String
     public var width: Int
     public var height: Int
@@ -43,7 +44,7 @@ public struct CameraStatus: Codable, Equatable, Sendable {
     public var wfMax: [Int]?
 
     enum CodingKeys: String, CodingKey {
-        case recording, codec, width, height, fps, overruns, peaking, zebras, ettr
+        case recording, codec, caq, width, height, fps, overruns, peaking, zebras, ettr
         case currentClip = "current_clip"
         case sampleBits = "sample_bits"
         case recordedFrames = "recorded_frames"

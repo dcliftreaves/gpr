@@ -137,6 +137,7 @@ data class ExposureMetrics(
 data class CameraStatus(
     val recording: Boolean = false,
     val codec: String = "AN03",
+    val caq: String = "off",
     val currentClip: String = "",
     val width: Int = 2028,
     val height: Int = 1520,
@@ -195,6 +196,7 @@ data class CameraStatus(
             return CameraStatus(
                 recording = o.optBoolean("recording", false),
                 codec = o.optString("codec", "AN03"),
+                caq = o.optString("caq", "off"),
                 currentClip = o.optString("current_clip", ""),
                 width = o.optInt("width", 2028),
                 height = o.optInt("height", 1520),
