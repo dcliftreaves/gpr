@@ -124,6 +124,7 @@ struct NoiseCalibrationOverrides {
     float alpha_per_gain = 0.0f;   /* 0 = auto sensor model */
     float read_slope = 0.0f;
     float read_intercept = 0.0f;
+    uint32_t caq_mode = GPR_AN03_CAQ_OFF;
 };
 
 /* Empirically calibrated Poisson-Gaussian noise curve (measured via temporal PTC on Pi 5 IMX477). */
@@ -147,6 +148,16 @@ static gpr_anscombe_params compute_sensor_anscombe(const std::string &camera_id,
             /* Unbinned full 12.3 MP sensor readout (4056x3040) */
             alpha_12 = 0.4180f * g;
             read_12  = 0.7000f * g + 0.8500f;
+        }
+    } else if (camera_id.find("imx585") != std::string::npos) {
+        /* Sony IMX585 STARVIS 2 dual-conversion-gain PTC (LCG < 4x gain, HCG >= 4x gain) */
+        if (g < 4.0f) {
+            alpha_12 = 0.1050f * g;
+            read_12  = 0.3200f * g + 0.9000f;
+        } else {
+            float g_hcg = g / 4.0f;
+            alpha_12 = 0.3400f * g_hcg;
+            read_12  = 0.3500f * g_hcg + 0.7500f;
         }
     }
 
@@ -921,7 +932,9 @@ function renderDrawer(){
   }else if(activeDrawer==='codec'){
     t.textContent='GVID RAW CODEC';
     const cur=(state.codec||'an03').toLowerCase();
-    b.innerHTML=`<div class="drow">${[['AN03','an03'],['AN02','an02'],['AN01','an01'],['BL01','bl01'],['VC-5','vc5']].map(([l,c])=>`<button class="opt ${cur===c?'act':''}" onclick="ctrl('codec','${c}');toggleDrawer('')">${l}</button>`).join('')}</div>`;
+    const curCaq=(state.caq||'off').toLowerCase();
+    b.innerHTML=`<div class="drow">${[['AN03','an03'],['AN02','an02'],['AN01','an01'],['BL01','bl01'],['VC-5','vc5']].map(([l,c])=>`<button class="opt ${cur===c?'act':''}" onclick="ctrl('codec','${c}');toggleDrawer('')">${l}</button>`).join('')}</div>`+
+      (cur==='an03'?`<div class="dnote" style="margin-top:8px">AN03 CHROMA / RATIO (CAQ)</div><div class="drow" style="margin-top:4px">${[['4:4:4 (OFF)','off'],['MED (~10:1)','medium'],['4:2:0 (~13:1)','high']].map(([l,m])=>`<button class="opt ${curCaq===m?'act':''}" onclick="ctrl('caq','${m}');toggleDrawer('')">${l}</button>`).join('')}</div>`:'');
   }else if(activeDrawer==='look'){
     t.textContent='FILM SIMULATION PACKS (EMBEDDED IN .GVID · RAW UNTOUCHED)';
     b.innerHTML=`<div class="drow" style="margin-bottom:8px"><button class="opt ${lookBypass?'act':''}" onclick="lookBypass=!lookBypass;applyLookCss();renderDrawer()">${lookBypass?'A/B: BYPASSED (TAP TO ENABLE)':'A/B: LUT ACTIVE (TAP TO BYPASS)'}</button></div>
@@ -1220,7 +1233,8 @@ struct MonitorState {
     std::atomic<bool> quit{false};
 
     std::mutex ctrl_mu;
-    std::string codec_str = "AN01";
+    std::string codec_str = "AN03";
+    std::atomic<uint32_t> caq_mode{GPR_AN03_CAQ_OFF};
     std::string current_clip_name;
     uint32_t take_index = 0;
 };
@@ -1646,6 +1660,12 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--shutter-us") && i + 1 < argc) shutter_us = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--gain") && i + 1 < argc) manual_gain = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--step-sigma") && i + 1 < argc) noise_ov.step_sigma = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--caq") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!std::strcmp(m, "off") || !std::strcmp(m, "0")) noise_ov.caq_mode = GPR_AN03_CAQ_OFF;
+            else if (!std::strcmp(m, "medium") || !std::strcmp(m, "med") || !std::strcmp(m, "1")) noise_ov.caq_mode = GPR_AN03_CAQ_MEDIUM;
+            else if (!std::strcmp(m, "high") || !std::strcmp(m, "420") || !std::strcmp(m, "2")) noise_ov.caq_mode = GPR_AN03_CAQ_HIGH;
+        }
         else if (!std::strcmp(argv[i], "--noise-alpha-1x") && i + 1 < argc) noise_ov.alpha_per_gain = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--noise-read-slope") && i + 1 < argc) noise_ov.read_slope = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--noise-read-int") && i + 1 < argc) noise_ov.read_intercept = std::strtof(argv[++i], nullptr);
@@ -1831,6 +1851,7 @@ int main(int argc, char **argv) {
 
     MonitorState mon;
     mon.codec_str = (initial_codec[0] == 'V') ? "VC5" : std::string(initial_codec, 4);
+    mon.caq_mode.store(noise_ov.caq_mode);
     mon.target_fps.store(fps);
     mon.manual_shutter_us.store(shutter_us);
     mon.manual_gain_x100.store((int32_t)std::lround(manual_gain * 100.0f));
@@ -1932,6 +1953,9 @@ int main(int argc, char **argv) {
             cap = nullptr;
             return false;
         }
+        uint32_t active_caq = mon.caq_mode.load();
+        if (active_caq != GPR_AN03_CAQ_OFF)
+            gpr_capture_set_an03_caq(cap, active_caq);
         std::memcpy(active_codec, codec4, 4);
         active_clip_path = path;
         take_accepted = 0;
@@ -2145,6 +2169,7 @@ int main(int argc, char **argv) {
                                 std::string sh = query_param(uri, "shutter_us");
                                 std::string gn = query_param(uri, "gain");
                                 std::string cd = query_param(uri, "codec");
+                                std::string cq = query_param(uri, "caq");
                                 std::string qt = query_param(uri, "quit");
 
                                 if (act.empty() && !rc_p.empty()) act = (rc_p == "1" || rc_p == "true") ? "start" : "stop";
@@ -2223,6 +2248,11 @@ int main(int argc, char **argv) {
                                         mon.codec_str = (tmp4[0] == 'V') ? "VC5" : std::string(tmp4, 4);
                                     }
                                 }
+                                if (!cq.empty() && !mon.is_recording.load()) {
+                                    if (cq == "off" || cq == "0") mon.caq_mode.store(GPR_AN03_CAQ_OFF);
+                                    else if (cq == "medium" || cq == "med" || cq == "1") mon.caq_mode.store(GPR_AN03_CAQ_MEDIUM);
+                                    else if (cq == "high" || cq == "420" || cq == "2") mon.caq_mode.store(GPR_AN03_CAQ_HIGH);
+                                }
                                 if (live_daemon && act == "start" && !mon.is_recording.load()) {
                                     start_live_take();
                                 } else if (live_daemon && act == "stop" && mon.is_recording.load()) {
@@ -2274,7 +2304,12 @@ int main(int argc, char **argv) {
                                 }
                                 std::string probe_dir = live_daemon ? std::string(output_dir) : std::string(output_path);
                                 uint64_t free_b = query_disk_free_bytes(probe_dir);
-                                double bps_est = (cstr == "AN03") ? 1.35 : ((cstr == "VC5" || cstr == "AN02") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50));
+                                uint32_t cur_caq = mon.caq_mode.load();
+                                const char *caq_str = (cur_caq == GPR_AN03_CAQ_HIGH) ? "high"
+                                    : ((cur_caq == GPR_AN03_CAQ_MEDIUM) ? "medium" : "off");
+                                double an03_bps = (cur_caq == GPR_AN03_CAQ_HIGH) ? 0.98
+                                    : ((cur_caq == GPR_AN03_CAQ_MEDIUM) ? 1.15 : 1.35);
+                                double bps_est = (cstr == "AN03") ? an03_bps : ((cstr == "VC5" || cstr == "AN02") ? 1.65 : ((cstr == "AN01") ? 3.10 : 6.50));
                                 double bytes_per_sec = ((double)raw_width * raw_height * bps_est / 8.0) * live_fps;
                                 double est_min = (bytes_per_sec > 1.0) ? ((double)free_b / bytes_per_sec / 60.0) : 0.0;
 
@@ -2298,7 +2333,7 @@ int main(int argc, char **argv) {
                                 };
                                 char body[2304];
                                 int blen = std::snprintf(body, sizeof(body),
-                                    "{\"recording\":%s,\"codec\":\"%s\",\"current_clip\":\"%s\","
+                                    "{\"recording\":%s,\"codec\":\"%s\",\"caq\":\"%s\",\"current_clip\":\"%s\","
                                     "\"width\":%u,\"height\":%u,\"sample_bits\":%u,\"fps\":%u,"
                                     "\"recorded_frames\":%llu,\"overruns\":%llu,"
                                     "\"exposure_us\":%lld,\"analogue_gain\":%.3f,\"colour_temperature_k\":%d,"
@@ -2307,7 +2342,7 @@ int main(int argc, char **argv) {
                                     "\"cinepi_redis\":%s,\"calibrated_profile\":\"%s\","
                                     "\"disk_free_bytes\":%llu,\"est_minutes_remaining\":%.2f,",
                                     mon.is_recording.load() ? "true" : "false",
-                                    cstr.c_str(), cname.c_str(),
+                                    cstr.c_str(), caq_str, cname.c_str(),
                                     raw_width, raw_height, output_sample_bits, live_fps,
                                     (unsigned long long)rec_f, (unsigned long long)ovr_f,
                                     (long long)atomic_exposure_us.load(), (double)atomic_gain.load(),

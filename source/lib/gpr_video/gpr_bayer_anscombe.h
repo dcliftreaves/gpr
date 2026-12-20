@@ -88,6 +88,19 @@ int gpr_bayer_an02_decode(const uint8_t *in, size_t in_size,
 #define GPR_BAYER_AN03_MAGIC "AN03"
 #define GPR_BAYER_AN03_HEADER_BYTES 64
 
+/* Component-Aware Quantization (CAQ) modes for AN03.
+ * Preserves full-resolution Green Sum (GS / luma) while relaxing or dropping
+ * high-frequency chroma (RG_site, BG_site) and green-difference (GD) subbands.
+ *   OFF    (0): Standard 4:4:4 Star-Tetrix (~8-9:1 at 0.75 sigma, AN03 v1 bit-exact).
+ *   MEDIUM (1): Gentle Lv0/Lv1 chroma relaxation (~10-12:1, AN03 v2).
+ *   HIGH   (2): Quarter-res 4:2:0-style chroma (drops Lv0 chroma/GD subbands, ~13-17:1, faster).
+ */
+enum {
+    GPR_AN03_CAQ_OFF    = 0,
+    GPR_AN03_CAQ_MEDIUM = 1,
+    GPR_AN03_CAQ_HIGH   = 2
+};
+
 size_t gpr_bayer_an03_max_bytes(uint32_t width, uint32_t height, uint32_t sample_bits);
 
 int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
@@ -100,6 +113,13 @@ int gpr_bayer_an03_encode_st(const uint16_t *pixels, uint32_t width, uint32_t he
                              uint32_t sample_bits, uint32_t cfa_phase,
                              const gpr_anscombe_params *params,
                              uint8_t *out, size_t out_capacity, size_t *out_size);
+
+/* Extended AN03 encoder with explicit Component-Aware Quantization (caq_mode) and threading control. */
+int gpr_bayer_an03_encode_ex(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, uint32_t cfa_phase, uint32_t caq_mode,
+                             const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size,
+                             int single_thread);
 
 int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
                           uint16_t *out_pixels, uint32_t expected_width,

@@ -96,6 +96,7 @@ struct Slot {
 struct gpr_capture {
     gpr_capture_config cfg;
     char codec[4] = {'V','C','5','\0'};
+    uint32_t an03_caq_mode = 0;
     gpr_capture_callbacks callbacks;
     gpr_capture_encoded_fn encoded=nullptr;
     void *encoded_user=nullptr;
@@ -224,15 +225,11 @@ struct gpr_capture {
                                                    (!std::memcmp(cfg.video.cfa,"GRBG",4)) ? 2U :
                                                    (!std::memcmp(cfg.video.cfa,"BGGR",4)) ? 3U : 0U;
                                 if (is_an03) {
-                                    enc_err = multi_worker
-                                        ? gpr_bayer_an03_encode_st(
-                                            reinterpret_cast<const uint16_t *>(slot.input),
-                                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
-                                            cfa_idx,&ap,buf,max_bytes,&coded_size)
-                                        : gpr_bayer_an03_encode(
-                                            reinterpret_cast<const uint16_t *>(slot.input),
-                                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
-                                            cfa_idx,&ap,buf,max_bytes,&coded_size);
+                                    enc_err = gpr_bayer_an03_encode_ex(
+                                        reinterpret_cast<const uint16_t *>(slot.input),
+                                        cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                        cfa_idx,an03_caq_mode,&ap,buf,max_bytes,&coded_size,
+                                        multi_worker ? 1 : 0);
                                 } else if (is_an02) {
                                     enc_err = multi_worker
                                         ? gpr_bayer_an02_encode_st(
@@ -494,6 +491,13 @@ extern "C" int gpr_capture_create_with_encoder_rows(const gpr_capture_config *cf
     const gpr_capture_callbacks *cb,gpr_capture_encoded_fn encoded,void *encoded_user,
     gpr_capture_preview_row_fn rows,void *row_user,gpr_capture **out) {
     return create_capture(cfg,"VC5\0",cb,encoded,encoded_user,nullptr,nullptr,rows,row_user,out);
+}
+extern "C" int gpr_capture_set_an03_caq(gpr_capture *c, uint32_t caq_mode) {
+    if (!c || caq_mode > GPR_AN03_CAQ_HIGH) return GPR_CAPTURE_INVALID;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (c->closing || c->stats.submitted > 0) return GPR_CAPTURE_CLOSED;
+    c->an03_caq_mode = caq_mode;
+    return GPR_CAPTURE_OK;
 }
 extern "C" int gpr_capture_submit_anscombe(gpr_capture *c,const gpr_capture_frame *frame,
                                            const gpr_anscombe_params *anscombe,uint32_t timeout_ms) {

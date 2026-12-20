@@ -14,6 +14,7 @@
 #endif
 
 #define AN03_VERSION 1U
+#define AN03_VERSION_CAQ 2U
 #define AN03_MAX_LEVELS 3U
 #define AN03_FP_SCALE 16.0
 #define AN03_INV_FP_SCALE (1.0 / 16.0)
@@ -631,24 +632,28 @@ static void dwt53_2d_inv_s32(int32_t *plane, uint32_t stride, uint32_t pw, uint3
 /* ---- Plane-Calibrated Subband Quantization (GS, GD, RG_site, BG_site) ---- */
 
 typedef struct {
-    int32_t ll_step;
-    int32_t thresh[AN03_MAX_LEVELS][3];
-    int32_t step[AN03_MAX_LEVELS][3];
-    double  eta_removed_var;
+    int32_t  ll_step;
+    int32_t  thresh[AN03_MAX_LEVELS][3];
+    int32_t  step[AN03_MAX_LEVELS][3];
+    double   eta_removed_var;
+    uint32_t drop_lv0;
 } an03_quant_table;
 
 /* Plane index: 0=GS (std 1/sqrt(2)), 1=GD (std sqrt(2)), 2=RG_site (std sqrt(1.25)), 3=BG_site (std sqrt(1.25)) */
-static void build_plane_quant_table(float step_sigma, unsigned levels, unsigned plane_id, an03_quant_table *qt) {
+static void build_plane_quant_table(float step_sigma, unsigned levels, unsigned plane_id,
+                                    uint32_t caq_mode, an03_quant_table *qt) {
     static const double kPlaneNoiseStd[4] = {
         0.7071067811865475, /* GS: mean of 2 independent greens -> sigma / sqrt(2) */
         1.4142135623730951, /* GD: diff of 2 independent greens -> sigma * sqrt(2) */
         1.2298373876248843, /* RG_site: sqrt(1.25) * 1.10 gentle chroma weighting  */
         1.2298373876248843  /* BG_site: sqrt(1.25) * 1.10 gentle chroma weighting  */
     };
-    const double p_scale = kPlaneNoiseStd[plane_id & 3U];
+    const unsigned pid = plane_id & 3U;
+    const double p_scale = kPlaneNoiseStd[pid];
     const double s_sigma = (double)step_sigma * p_scale;
     int32_t lls = (int32_t)llround(2.0 * s_sigma);
     qt->ll_step = (lls < 1) ? 1 : lls;
+    qt->drop_lv0 = (caq_mode == GPR_AN03_CAQ_HIGH && pid >= 2U && levels >= 2U) ? 1U : 0U;
 
     static const double kThreshMult[AN03_MAX_LEVELS] = { 2.50, 1.15, 0.50 };
     static const double kStepMult[AN03_MAX_LEVELS]   = { 1.85, 0.95, 0.50 };
@@ -657,12 +662,27 @@ static void build_plane_quant_table(float step_sigma, unsigned levels, unsigned 
     double ll_norm2 = 1.0;
     double eta_sum = 0.0;
     for (unsigned lv = 0; lv < levels; ++lv) {
+        double caq_mult = 1.0;
+        if (pid >= 1U) {
+            if (caq_mode == GPR_AN03_CAQ_MEDIUM) {
+                if (lv == 0U) caq_mult = (pid == 1U) ? 1.40 : 1.75;
+                else if (lv == 1U) caq_mult = (pid == 1U) ? 1.15 : 1.30;
+            } else if (caq_mode == GPR_AN03_CAQ_HIGH) {
+                if (pid == 1U) {
+                    if (lv == 0U) caq_mult = 1.85;
+                    else if (lv == 1U) caq_mult = 1.35;
+                } else {
+                    if (lv == 1U) caq_mult = 1.40;
+                    else if (lv == 2U) caq_mult = 1.15;
+                }
+            }
+        }
         double sig_hl_lh = AN03_FP_SCALE * ll_norm2 * 1.03832798286476;
         double sig_hh    = AN03_FP_SCALE * ll_norm2 * 1.50000000000000;
         double sigs[3]   = { sig_hl_lh, sig_hl_lh, sig_hh };
         for (int b = 0; b < 3; ++b) {
-            int32_t th = (int32_t)llround(kThreshMult[lv] * s_sigma * sigs[b]);
-            int32_t st = (int32_t)llround(kStepMult[lv]   * s_sigma * sigs[b]);
+            int32_t th = (int32_t)llround(kThreshMult[lv] * caq_mult * s_sigma * sigs[b]);
+            int32_t st = (int32_t)llround(kStepMult[lv]   * caq_mult * s_sigma * sigs[b]);
             qt->thresh[lv][b] = (th < 1) ? 1 : th;
             qt->step[lv][b]   = (st < 1) ? 1 : st;
         }
@@ -1458,6 +1478,7 @@ static void *encode_plane_worker(void *arg) {
         }
         encode_ll_s16(&bw, dst_plane, t->pw, ws[t->levels], hs[t->levels], t->qt.ll_step);
         for (int lv = (int)t->levels - 1; lv >= 0; --lv) {
+            if (lv == 0 && t->qt.drop_lv0) continue;
             uint32_t cw = ws[lv], ch = hs[lv], nw = ws[lv + 1], nh = hs[lv + 1];
             uint32_t hw = cw - nw, hh = ch - nh;
             encode_detail_quad_s16(&bw, dst_plane, t->pw, nw, 0U, hw, nh, t->qt.thresh[lv][0], t->qt.step[lv][0]);
@@ -1470,6 +1491,7 @@ static void *encode_plane_worker(void *arg) {
         dwt53_2d_fwd_s32(plane, t->pw, t->pw, t->ph, t->levels, scratch);
         encode_ll_s32(&bw, plane, t->pw, ws[t->levels], hs[t->levels], t->qt.ll_step);
         for (int lv = (int)t->levels - 1; lv >= 0; --lv) {
+            if (lv == 0 && t->qt.drop_lv0) continue;
             uint32_t cw = ws[lv], ch = hs[lv], nw = ws[lv + 1], nh = hs[lv + 1];
             uint32_t hw = cw - nw, hh = ch - nh;
             encode_detail_quad_s32(&bw, plane, t->pw, nw, 0U, hw, nh, t->qt.thresh[lv][0], t->qt.step[lv][0]);
@@ -1500,6 +1522,7 @@ static void *decode_plane_worker(void *arg) {
         memset(plane, 0, (size_t)t->pw * t->ph * sizeof(int16_t));
         rc = decode_ll_s16(&br, plane, t->pw, ws[t->levels], hs[t->levels], t->qt.ll_step);
         for (int lv = (int)t->levels - 1; lv >= 0 && rc == GPR_AN_OK; --lv) {
+            if (lv == 0 && t->qt.drop_lv0) continue;
             uint32_t cw = ws[lv], ch = hs[lv], nw = ws[lv + 1], nh = hs[lv + 1];
             uint32_t hw = cw - nw, hh = ch - nh;
             rc = decode_detail_quad_s16(&br, plane, t->pw, nw, 0U, hw, nh, t->qt.thresh[lv][0], t->qt.step[lv][0]);
@@ -1515,6 +1538,7 @@ static void *decode_plane_worker(void *arg) {
         memset(plane, 0, (size_t)t->pw * t->ph * sizeof(int32_t));
         rc = decode_ll_s32(&br, plane, t->pw, ws[t->levels], hs[t->levels], t->qt.ll_step);
         for (int lv = (int)t->levels - 1; lv >= 0 && rc == GPR_AN_OK; --lv) {
+            if (lv == 0 && t->qt.drop_lv0) continue;
             uint32_t cw = ws[lv], ch = hs[lv], nw = ws[lv + 1], nh = hs[lv + 1];
             uint32_t hw = cw - nw, hh = ch - nh;
             rc = decode_detail_quad_s32(&br, plane, t->pw, nw, 0U, hw, nh, t->qt.thresh[lv][0], t->qt.step[lv][0]);
@@ -1530,11 +1554,11 @@ static void *decode_plane_worker(void *arg) {
 }
 
 static int an03_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t height,
-                            uint32_t sample_bits, uint32_t cfa_phase,
+                            uint32_t sample_bits, uint32_t cfa_phase, uint32_t caq_mode,
                             const gpr_anscombe_params *params,
                             uint8_t *out, size_t out_capacity, size_t *out_size,
                             int single_thread) {
-    if (!pixels || !params || !out || !out_size || cfa_phase > 3U) return GPR_AN_BAD_ARG;
+    if (!pixels || !params || !out || !out_size || cfa_phase > 3U || caq_mode > GPR_AN03_CAQ_HIGH) return GPR_AN_BAD_ARG;
     if (!valid_dims(width, height, sample_bits) || !params_valid(params, sample_bits)) return GPR_AN_BAD_ARG;
     if (out_capacity <= GPR_BAYER_AN03_HEADER_BYTES + 16U) return GPR_AN_BUFFER_TOO_SMALL;
 
@@ -1592,7 +1616,7 @@ static int an03_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t hei
     memset(tasks, 0, sizeof(tasks));
     for (unsigned c = 0; c < 4; ++c) {
         tasks[c].pw = pw; tasks[c].ph = ph; tasks[c].levels = levels; tasks[c].use_s16 = use_s16;
-        build_plane_quant_table(params->step_sigma, levels, c, &tasks[c].qt);
+        build_plane_quant_table(params->step_sigma, levels, c, caq_mode, &tasks[c].qt);
         if (use_s16) {
             int16_t *base16 = (int16_t *)(ws_base + c * per_plane_ints);
             tasks[c].plane_buf = base16;
@@ -1647,10 +1671,10 @@ static int an03_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t hei
 
     memset(out, 0, GPR_BAYER_AN03_HEADER_BYTES);
     memcpy(out, GPR_BAYER_AN03_MAGIC, 4);
-    out[4] = (uint8_t)AN03_VERSION;
+    out[4] = (uint8_t)((caq_mode > 0U) ? AN03_VERSION_CAQ : AN03_VERSION);
     out[5] = (uint8_t)sample_bits;
     out[6] = (uint8_t)levels;
-    out[7] = (uint8_t)cfa_phase;
+    out[7] = (uint8_t)((cfa_phase & 3U) | ((caq_mode & 3U) << 2));
     put_u32_le(out + 8, width);
     put_u32_le(out + 12, height);
     put_u32_le(out + 16, params->black_level);
@@ -1667,18 +1691,26 @@ static int an03_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t hei
     return GPR_AN_OK;
 }
 
+int gpr_bayer_an03_encode_ex(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, uint32_t cfa_phase, uint32_t caq_mode,
+                             const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size,
+                             int single_thread) {
+    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, caq_mode, params, out, out_capacity, out_size, single_thread);
+}
+
 int gpr_bayer_an03_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
                           uint32_t sample_bits, uint32_t cfa_phase,
                           const gpr_anscombe_params *params,
                           uint8_t *out, size_t out_capacity, size_t *out_size) {
-    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, params, out, out_capacity, out_size, 0);
+    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, GPR_AN03_CAQ_OFF, params, out, out_capacity, out_size, 0);
 }
 
 int gpr_bayer_an03_encode_st(const uint16_t *pixels, uint32_t width, uint32_t height,
                              uint32_t sample_bits, uint32_t cfa_phase,
                              const gpr_anscombe_params *params,
                              uint8_t *out, size_t out_capacity, size_t *out_size) {
-    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, params, out, out_capacity, out_size, 1);
+    return an03_encode_impl(pixels, width, height, sample_bits, cfa_phase, GPR_AN03_CAQ_OFF, params, out, out_capacity, out_size, 1);
 }
 
 int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
@@ -1689,9 +1721,15 @@ int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
     if (in_size <= GPR_BAYER_AN03_HEADER_BYTES) return GPR_AN_CORRUPT;
     if (memcmp(in, GPR_BAYER_AN03_MAGIC, 4) != 0) return GPR_AN_CORRUPT;
     if (gpr_gvid_crc32(0, in, 56) != get_u32_le(in + 56)) return GPR_AN_CORRUPT;
-    if (in[4] != AN03_VERSION || in[5] != (uint8_t)expected_sample_bits || in[7] > 3U) return GPR_AN_CORRUPT;
+    const uint8_t version = in[4];
+    if ((version != AN03_VERSION && version != AN03_VERSION_CAQ) ||
+        in[5] != (uint8_t)expected_sample_bits) return GPR_AN_CORRUPT;
+    if (version == AN03_VERSION && in[7] > 3U) return GPR_AN_CORRUPT;
+    if (version == AN03_VERSION_CAQ && (in[7] & 0xF0U) != 0U) return GPR_AN_CORRUPT;
     unsigned levels = in[6];
-    uint32_t cfa_phase = in[7];
+    uint32_t cfa_phase = in[7] & 3U;
+    uint32_t caq_mode  = (version >= AN03_VERSION_CAQ) ? ((in[7] >> 2) & 3U) : 0U;
+    if (caq_mode > GPR_AN03_CAQ_HIGH) return GPR_AN_CORRUPT;
     if (levels > AN03_MAX_LEVELS || levels != choose_levels(expected_width >> 1, expected_height >> 1)) return GPR_AN_CORRUPT;
     if (get_u32_le(in + 8) != expected_width || get_u32_le(in + 12) != expected_height) return GPR_AN_CORRUPT;
 
@@ -1724,7 +1762,7 @@ int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
     if (z_fp_max <= z_fp_min || (int64_t)z_fp_max - (int64_t)z_fp_min > 2000000LL) return GPR_AN_CORRUPT;
 
     an03_quant_table qt0;
-    build_plane_quant_table(p.step_sigma, levels, 0U, &qt0);
+    build_plane_quant_table(p.step_sigma, levels, 0U, caq_mode, &qt0);
     uint16_t *inv_lut = (uint16_t *)malloc((size_t)(z_fp_max - z_fp_min + 1) * sizeof(uint16_t));
     if (!inv_lut) return GPR_AN_NOMEM;
     const double var_bias = 0.25 * alpha * qt0.eta_removed_var;
@@ -1755,7 +1793,7 @@ int gpr_bayer_an03_decode(const uint8_t *in, size_t in_size,
     size_t poff = 0;
     for (unsigned c = 0; c < 4; ++c) {
         tasks[c].pw = pw; tasks[c].ph = ph; tasks[c].levels = levels; tasks[c].use_s16 = use_s16;
-        build_plane_quant_table(p.step_sigma, levels, c, &tasks[c].qt);
+        build_plane_quant_table(p.step_sigma, levels, c, caq_mode, &tasks[c].qt);
         if (use_s16) {
             int16_t *base16 = (int16_t *)(ws_base + c * per_plane_ints);
             tasks[c].plane_buf = base16;

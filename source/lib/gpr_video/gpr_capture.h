@@ -115,6 +115,9 @@ int gpr_capture_create_with_encoder_rows(const gpr_capture_config *cfg,
  * Frame index is copied; no slot/payload pointer remains borrowed. */
 typedef void (*gpr_capture_encoder_wait_fn)(void *user,uint64_t frame_index);
 int gpr_capture_set_encoder_wait(gpr_capture *capture,gpr_capture_encoder_wait_fn wait,void *user);
+/* Configure AN03 Component-Aware Quantization mode (GPR_AN03_CAQ_OFF/MEDIUM/HIGH).
+ * Must be called before the first submission; ignored for non-AN03 streams. */
+int gpr_capture_set_an03_caq(gpr_capture *capture, uint32_t caq_mode);
 /* Thread-safe; submissions serialize in frame-index order. Input and metadata
  * are COPIED before success returns unless an input lease is supplied; copied
  * input includes repacking padded rows. Index is

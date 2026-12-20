@@ -713,9 +713,20 @@ private fun DrawerContent(
                 }
                 Text("Applies calibrated distortion, shading & optical sharpness in post (RAW untouched).", color = Color(0x80FFFFFF), fontSize = 10.sp)
             }
-            "codec" -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("AN03" to "an03", "AN02" to "an02", "AN01" to "an01", "BL01" to "bl01", "VC-5" to "vc5").forEach { (l, c) ->
-                    PillButton(l, status?.codec?.equals(c, ignoreCase = true) == true) { onControl(listOf("codec" to c)); onClose() }
+            "codec" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("AN03" to "an03", "AN02" to "an02", "AN01" to "an01", "BL01" to "bl01", "VC-5" to "vc5").forEach { (l, c) ->
+                        PillButton(l, status?.codec?.equals(c, ignoreCase = true) == true) { onControl(listOf("codec" to c)); onClose() }
+                    }
+                }
+                if ((status?.codec ?: "AN03").equals("an03", ignoreCase = true)) {
+                    Text("AN03 CHROMA / RATIO (CAQ)", color = Color(0x88FFFFFF), fontSize = 9.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val curCaq = (status?.caq ?: "off").lowercase()
+                        listOf("4:4:4 (OFF)" to "off", "MED (~10:1)" to "medium", "4:2:0 (~13:1)" to "high").forEach { (l, m) ->
+                            PillButton(l, curCaq == m) { onControl(listOf("caq" to m)); onClose() }
+                        }
+                    }
                 }
             }
             "look" -> {

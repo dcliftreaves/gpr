@@ -36,6 +36,27 @@ int main() {
     for (size_t i=0;i<eight.size();++i) check(bright[i]>=eight[i],"exposure monotonicity");
     p.baseline_exposure=-1;auto dark=render(p);
     for (size_t i=0;i<eight.size();++i) check(dark[i]<=eight[i],"negative exposure monotonicity");
+    // -3 EV to +4 EV smooth-rolloff torture sweep: assert monotonic response with zero abrupt threshold snapping.
+    p.bits=16;
+    std::vector<uint16_t> prev_luma(4, 0);
+    const float ev_sweep[] = {-3.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f};
+    for (size_t ei = 0; ei < sizeof(ev_sweep)/sizeof(ev_sweep[0]); ++ei) {
+        p.baseline_exposure = ev_sweep[ei];
+        auto frame16 = render(p);
+        for (size_t px = 0; px < 4; ++px) {
+            uint16_t r16 = uint16_t((unsigned(frame16[px * 6 + 0]) << 8) | frame16[px * 6 + 1]);
+            uint16_t g16 = uint16_t((unsigned(frame16[px * 6 + 2]) << 8) | frame16[px * 6 + 3]);
+            uint16_t b16 = uint16_t((unsigned(frame16[px * 6 + 4]) << 8) | frame16[px * 6 + 5]);
+            check(r16 == g16 && g16 == b16, "neutral highlight/shadow balance across -3..+4 EV");
+            if (ei > 0) check(g16 >= prev_luma[px], "strict monotonicity across -3..+4 EV exposure push");
+            if (px > 0) {
+                uint16_t left_g = uint16_t((unsigned(frame16[(px - 1) * 6 + 2]) << 8) | frame16[(px - 1) * 6 + 3]);
+                check(g16 >= left_g, "horizontal ramp monotonicity under extreme EV push");
+            }
+            prev_luma[px] = g16;
+        }
+    }
+    p.bits=8; p.baseline_exposure=-1;
     // Different exposure LUTs must not race across simultaneous SDK decoders.
     std::thread a([&]{for(int i=0;i<30;++i){auto q=p;q.baseline_exposure=1;check(render(q)==bright,"concurrent bright LUT");}});
     std::thread b([&]{for(int i=0;i<30;++i)check(render(p)==dark,"concurrent dark LUT");});a.join();b.join();

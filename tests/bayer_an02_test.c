@@ -164,6 +164,7 @@ static void test_an03_star_tetrix_all_cfa_and_corruption(void) {
         size_t sz = 0;
         REQUIRE(gpr_bayer_an03_encode(src, w, h, bits, cfa, &p, coded, cap, &sz) == GPR_AN_OK);
         REQUIRE(sz > GPR_BAYER_AN03_HEADER_BYTES && memcmp(coded, GPR_BAYER_AN03_MAGIC, 4) == 0);
+        REQUIRE(coded[4] == 1U); /* v1 bit-exact when CAQ_OFF */
         REQUIRE(gpr_bayer_an03_decode(coded, sz, dst, w, h, bits) == GPR_AN_OK);
         double mse = 0.0;
         for (size_t i = 0; i < n; ++i) {
@@ -177,6 +178,25 @@ static void test_an03_star_tetrix_all_cfa_and_corruption(void) {
         REQUIRE(gpr_bayer_an03_decode(coded, sz, dst, w, h, bits) == GPR_AN_CORRUPT);
         coded[sz - 1] ^= 0x55U;
         REQUIRE(gpr_bayer_an03_decode(coded, sz - 1, dst, w, h, bits) == GPR_AN_CORRUPT);
+
+        /* Verify CAQ_MEDIUM and CAQ_HIGH (quarter-res 4:2:0-style chroma) */
+        size_t sz_med = 0, sz_high = 0;
+        REQUIRE(gpr_bayer_an03_encode_ex(src, w, h, bits, cfa, GPR_AN03_CAQ_MEDIUM, &p, coded, cap, &sz_med, 0) == GPR_AN_OK);
+        REQUIRE(coded[4] == 2U && ((coded[7] >> 2) & 3U) == GPR_AN03_CAQ_MEDIUM);
+        REQUIRE(gpr_bayer_an03_decode(coded, sz_med, dst, w, h, bits) == GPR_AN_OK);
+
+        REQUIRE(gpr_bayer_an03_encode_ex(src, w, h, bits, cfa, GPR_AN03_CAQ_HIGH, &p, coded, cap, &sz_high, 1) == GPR_AN_OK);
+        REQUIRE(coded[4] == 2U && ((coded[7] >> 2) & 3U) == GPR_AN03_CAQ_HIGH);
+        REQUIRE(sz_high <= sz);
+        REQUIRE(gpr_bayer_an03_decode(coded, sz_high, dst, w, h, bits) == GPR_AN_OK);
+        double mse_h = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double d = (double)dst[i] - (double)src[i];
+            mse_h += d * d;
+        }
+        REQUIRE(sqrt(mse_h / (double)n) < 15.0);
+        /* Invalid CAQ mode rejected */
+        REQUIRE(gpr_bayer_an03_encode_ex(src, w, h, bits, cfa, 3U, &p, coded, cap, &sz_high, 0) == GPR_AN_BAD_ARG);
     }
 
     free(src); free(dst); free(coded);
