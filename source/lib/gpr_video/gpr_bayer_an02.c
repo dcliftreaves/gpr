@@ -1622,9 +1622,10 @@ static void run_4_planes(an02_plane_task tasks[4], void *(*fn)(void *)) {
     for (unsigned i = 0; i < 4; ++i) fn(&tasks[i]);
 }
 
-int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
-                          uint32_t sample_bits, const gpr_anscombe_params *params,
-                          uint8_t *out, size_t out_capacity, size_t *out_size) {
+static int an02_encode_impl(const uint16_t *pixels, uint32_t width, uint32_t height,
+                            uint32_t sample_bits, const gpr_anscombe_params *params,
+                            uint8_t *out, size_t out_capacity, size_t *out_size,
+                            int single_thread) {
     if (!pixels || !params || !out || !out_size) return GPR_AN_BAD_ARG;
     if (!valid_dims(width, height, sample_bits) || !params_valid(params, sample_bits))
         return GPR_AN_BAD_ARG;
@@ -1702,7 +1703,11 @@ int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
         tasks[c].out_cap = plane_cap;
     }
 
-    run_4_planes(tasks, encode_an02_plane_worker);
+    if (single_thread) {
+        for (unsigned c = 0; c < 4; ++c) encode_an02_plane_worker(&tasks[c]);
+    } else {
+        run_4_planes(tasks, encode_an02_plane_worker);
+    }
     release_an02_workspace(ws_base, ws_cached);
     if (fwd_lut != stack_fwd_lut) free(fwd_lut);
 
@@ -1753,6 +1758,18 @@ int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t heigh
 
     *out_size = GPR_BAYER_AN02_HEADER_BYTES + total_payload;
     return GPR_AN_OK;
+}
+
+int gpr_bayer_an02_encode(const uint16_t *pixels, uint32_t width, uint32_t height,
+                          uint32_t sample_bits, const gpr_anscombe_params *params,
+                          uint8_t *out, size_t out_capacity, size_t *out_size) {
+    return an02_encode_impl(pixels, width, height, sample_bits, params, out, out_capacity, out_size, 0);
+}
+
+int gpr_bayer_an02_encode_st(const uint16_t *pixels, uint32_t width, uint32_t height,
+                             uint32_t sample_bits, const gpr_anscombe_params *params,
+                             uint8_t *out, size_t out_capacity, size_t *out_size) {
+    return an02_encode_impl(pixels, width, height, sample_bits, params, out, out_capacity, out_size, 1);
 }
 
 int gpr_bayer_an02_decode(const uint8_t *in, size_t in_size,

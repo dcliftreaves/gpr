@@ -276,7 +276,7 @@ fun CinemaMonitorScreen(client: CameraClient) {
                 TopPill("LENS", status?.lens ?: "16mm f/1.4", activeDrawer == "lens") {
                     activeDrawer = if (activeDrawer == "lens") "" else "lens"
                 }
-                TopPill("RAW", status?.codec ?: "AN02", activeDrawer == "codec") {
+                TopPill("RAW", status?.codec ?: "AN03", activeDrawer == "codec") {
                     activeDrawer = if (activeDrawer == "codec") "" else "codec"
                 }
                 Spacer(Modifier.width(6.dp))
@@ -714,7 +714,7 @@ private fun DrawerContent(
                 Text("Applies calibrated distortion, shading & optical sharpness in post (RAW untouched).", color = Color(0x80FFFFFF), fontSize = 10.sp)
             }
             "codec" -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("AN02" to "an02", "AN01" to "an01", "BL01" to "bl01", "VC-5" to "vc5").forEach { (l, c) ->
+                listOf("AN03" to "an03", "AN02" to "an02", "AN01" to "an01", "BL01" to "bl01", "VC-5" to "vc5").forEach { (l, c) ->
                     PillButton(l, status?.codec?.equals(c, ignoreCase = true) == true) { onControl(listOf("codec" to c)); onClose() }
                 }
             }

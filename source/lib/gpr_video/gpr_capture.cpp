@@ -124,17 +124,20 @@ struct gpr_capture {
     std::mutex mutex;
     std::timed_mutex submission;
     std::condition_variable changed;
-    std::vector<size_t> available, raw_queue, encoded_queue;
-    std::thread encoder, writer;
+    std::vector<size_t> available, raw_queue;
+    std::map<uint64_t, size_t> ready_encoded;
+    std::vector<std::thread> encoders;
+    std::thread writer;
+    size_t active_encoders = 0;
     gpr_capture_stats stats = {};
     bool closing = false, encoder_done = false, writer_done = false;
-    uint64_t next_index = 0, last_timestamp = 0;
+    uint64_t next_index = 0, next_write_index = 0, last_timestamp = 0;
 
     gpr_capture(const gpr_capture_config &config, const gpr_capture_callbacks &cb)
         : cfg(config), callbacks(cb), slots(config.max_inflight), workspace(config.workspace_bytes) {
         if (config.metadata_size) metadata.assign(static_cast<const uint8_t *>(config.metadata),
                     static_cast<const uint8_t *>(config.metadata)+config.metadata_size);
-        available.reserve(slots.size()); raw_queue.reserve(slots.size()); encoded_queue.reserve(slots.size());
+        available.reserve(slots.size()); raw_queue.reserve(slots.size());
         for (size_t i=0; i<slots.size(); ++i) {
             slots[i].metadata.reserve(GPR_GVID_METADATA_LIMIT);
             available.push_back(i);
@@ -151,7 +154,8 @@ struct gpr_capture {
         closing = true;
         // Raw input leases must be released on the codec thread, outside locks.
         // That worker drains raw_queue before reporting encoder_done.
-        while (!encoded_queue.empty()) { size_t i=encoded_queue.back(); encoded_queue.pop_back(); release_locked(i,true); }
+        for (auto &kv : ready_encoded) release_locked(kv.second, true);
+        ready_encoded.clear();
         changed.notify_all();
     }
     void fail(int error) { std::lock_guard<std::mutex> lock(mutex); fail_locked(error); }
@@ -180,6 +184,8 @@ struct gpr_capture {
             p.pixel_format=formats[phase][(cfg.video.sample_bits-12)/2];
             p.mem_alloc=cfg.workspace_bytes ? workspace_alloc : std::malloc;
             p.mem_free=cfg.workspace_bytes ? workspace_free : std::free;
+            const bool multi_worker = (encoders.size() > 1);
+            std::vector<uint8_t> worker_scratch;
             for (;;) {
                 size_t index;
                 {
@@ -205,8 +211,8 @@ struct gpr_capture {
                                 ? gpr_bayer_anscombe_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits)
                                 : gpr_bayer_lossless_max_bytes(cfg.video.width,cfg.video.height,cfg.video.sample_bits)));
                     if (max_bytes) {
-                        uint8_t *buf=static_cast<uint8_t *>(std::malloc(max_bytes));
-                        std::unique_ptr<uint8_t,Slot::FreePayload> owner(buf);
+                        if (worker_scratch.size() < max_bytes) worker_scratch.resize(max_bytes);
+                        uint8_t *buf = worker_scratch.data();
                         size_t coded_size=0;
                         int enc_err=GPR_BL_NOMEM;
                         if (buf) {
@@ -217,20 +223,32 @@ struct gpr_capture {
                                 uint32_t cfa_idx = (!std::memcmp(cfg.video.cfa,"GBRG",4)) ? 1U :
                                                    (!std::memcmp(cfg.video.cfa,"GRBG",4)) ? 2U :
                                                    (!std::memcmp(cfg.video.cfa,"BGGR",4)) ? 3U : 0U;
-                                enc_err=is_an03
-                                    ? gpr_bayer_an03_encode(
-                                        reinterpret_cast<const uint16_t *>(slot.input),
-                                        cfg.video.width,cfg.video.height,cfg.video.sample_bits,
-                                        cfa_idx,&ap,buf,max_bytes,&coded_size)
-                                    : (is_an02
-                                        ? gpr_bayer_an02_encode(
+                                if (is_an03) {
+                                    enc_err = multi_worker
+                                        ? gpr_bayer_an03_encode_st(
+                                            reinterpret_cast<const uint16_t *>(slot.input),
+                                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                            cfa_idx,&ap,buf,max_bytes,&coded_size)
+                                        : gpr_bayer_an03_encode(
+                                            reinterpret_cast<const uint16_t *>(slot.input),
+                                            cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                            cfa_idx,&ap,buf,max_bytes,&coded_size);
+                                } else if (is_an02) {
+                                    enc_err = multi_worker
+                                        ? gpr_bayer_an02_encode_st(
                                             reinterpret_cast<const uint16_t *>(slot.input),
                                             cfg.video.width,cfg.video.height,cfg.video.sample_bits,
                                             &ap,buf,max_bytes,&coded_size)
-                                        : gpr_bayer_anscombe_encode(
+                                        : gpr_bayer_an02_encode(
                                             reinterpret_cast<const uint16_t *>(slot.input),
                                             cfg.video.width,cfg.video.height,cfg.video.sample_bits,
-                                            &ap,buf,max_bytes,&coded_size));
+                                            &ap,buf,max_bytes,&coded_size);
+                                } else {
+                                    enc_err = gpr_bayer_anscombe_encode(
+                                        reinterpret_cast<const uint16_t *>(slot.input),
+                                        cfg.video.width,cfg.video.height,cfg.video.sample_bits,
+                                        &ap,buf,max_bytes,&coded_size);
+                                }
                             } else {
                                 enc_err=gpr_bayer_lossless_encode(
                                     reinterpret_cast<const uint16_t *>(slot.input),
@@ -241,12 +259,16 @@ struct gpr_capture {
                         slot.encode_ns=elapsed(start);
                         okay=(enc_err==0 && coded_size>0 && coded_size<=max_bytes);
                         if (okay) {
-                            uint8_t *shrunk=static_cast<uint8_t *>(std::realloc(owner.get(),coded_size));
-                            if (shrunk) { owner.release(); slot.encoded.reset(shrunk); }
-                            else { slot.encoded.reset(owner.release()); }
-                            slot.payload_crc=gpr_gvid_crc32(0,slot.encoded.get(),coded_size);
-                            std::vector<uint8_t>().swap(slot.payload);
-                            slot.payload_size=coded_size;
+                            uint8_t *copy_buf=static_cast<uint8_t *>(std::malloc(coded_size));
+                            if (copy_buf) {
+                                std::memcpy(copy_buf, buf, coded_size);
+                                slot.encoded.reset(copy_buf);
+                                slot.payload_crc=gpr_gvid_crc32(0,copy_buf,coded_size);
+                                std::vector<uint8_t>().swap(slot.payload);
+                                slot.payload_size=coded_size;
+                            } else {
+                                okay=false;
+                            }
                         }
                     } else {
                         slot.encode_ns=elapsed(start);
@@ -302,7 +324,7 @@ struct gpr_capture {
                     if (!okay) fail_locked(GPR_CAPTURE_CODEC);
                     if (stats.error) { release_locked(index,true); owned=SIZE_MAX; break; }
                     ++stats.encoded; stats.encode_ns+=slot.encode_ns;
-                    encoded_queue.push_back(index); owned=SIZE_MAX; changed.notify_all();
+                    ready_encoded[slot.index]=index; owned=SIZE_MAX; changed.notify_all();
                     wait=encoder_wait;wait_user=encoder_wait_user;
                     encoder_wait_active=wait!=nullptr;
                 }
@@ -332,7 +354,9 @@ struct gpr_capture {
         }
         current_workspace=nullptr;
         std::lock_guard<std::mutex> lock(mutex);
-        encoder_done=true; changed.notify_all();
+        if (active_encoders > 0) --active_encoders;
+        if (active_encoders == 0) encoder_done=true;
+        changed.notify_all();
     }
     bool emit(const void *p, size_t n, uint32_t *crc) {
         if (!n) return true;
@@ -353,15 +377,23 @@ struct gpr_capture {
                 for (;;) {
                     {
                         std::unique_lock<std::mutex> lock(mutex);
-                        changed.wait(lock,[&]{ return stats.error || !encoded_queue.empty() || encoder_done; });
+                        changed.wait(lock,[&]{
+                            return stats.error ||
+                                   ready_encoded.find(next_write_index) != ready_encoded.end() ||
+                                   (encoder_done && ready_encoded.empty());
+                        });
                         if (stats.error) break;
-                        if (encoded_queue.empty() && encoder_done) {
-                            lock.unlock();
-                            uint8_t end[48]; gpr_gvid_write_end(end,count,timestamp,payload_bytes,crc);
-                            if (!emit(end,48,nullptr)) fail(GPR_CAPTURE_WRITER);
-                            break;
+                        auto it = ready_encoded.find(next_write_index);
+                        if (it == ready_encoded.end()) {
+                            if (encoder_done) {
+                                lock.unlock();
+                                uint8_t end[48]; gpr_gvid_write_end(end,count,timestamp,payload_bytes,crc);
+                                if (!emit(end,48,nullptr)) fail(GPR_CAPTURE_WRITER);
+                                break;
+                            }
+                            continue;
                         }
-                        owned=encoded_queue.front(); encoded_queue.erase(encoded_queue.begin()); owned_written=false;
+                        owned=it->second; ready_encoded.erase(it); ++next_write_index; owned_written=false;
                     }
                     Slot &slot=slots[owned];
                     auto start=Clock::now(); uint8_t frame[48];
@@ -432,9 +464,20 @@ static int create_capture(const gpr_capture_config *cfg, const char codec[4],
         capture->encoded=encoded;capture->encoded_user=encoded_user;
         capture->preview=preview;capture->preview_user=preview_user;
         capture->preview_rows=rows;capture->preview_row_user=row_user;
-        capture->encoder=std::thread(&gpr_capture::encode_loop,capture.get());
-        try { capture->writer=std::thread(&gpr_capture::write_loop,capture.get()); }
-        catch (...) { capture->fail(GPR_CAPTURE_NOMEM); capture->encoder.join(); throw; }
+        bool parallel_codec = (!std::memcmp(codec,"AN02",4) || !std::memcmp(codec,"AN03",4)) && !encoded;
+        size_t hw_cores = std::max<size_t>(1, std::thread::hardware_concurrency());
+        size_t n_workers = parallel_codec ? std::min<size_t>(4, std::min<size_t>(cfg->max_inflight, hw_cores)) : 1;
+        capture->active_encoders = n_workers;
+        capture->encoders.reserve(n_workers);
+        try {
+            for (size_t w = 0; w < n_workers; ++w)
+                capture->encoders.emplace_back(&gpr_capture::encode_loop, capture.get());
+            capture->writer=std::thread(&gpr_capture::write_loop,capture.get());
+        } catch (...) {
+            capture->fail(GPR_CAPTURE_NOMEM);
+            for (auto &t : capture->encoders) if (t.joinable()) t.join();
+            throw;
+        }
         *out=capture.release(); return GPR_CAPTURE_OK;
     } catch (...) { return GPR_CAPTURE_NOMEM; }
 }
@@ -540,7 +583,9 @@ extern "C" void gpr_capture_cancel(gpr_capture *c) { if (c) c->fail(GPR_CAPTURE_
 extern "C" void gpr_capture_destroy(gpr_capture *c) {
     if (!c) return;
     gpr_capture_finish(c);
-    c->encoder.join(); c->writer.join(); delete c;
+    for (auto &t : c->encoders) if (t.joinable()) t.join();
+    if (c->writer.joinable()) c->writer.join();
+    delete c;
 }
 extern "C" int gpr_capture_get_stats(gpr_capture *c,gpr_capture_stats *out) {
     if (!c || !out) return GPR_CAPTURE_INVALID;

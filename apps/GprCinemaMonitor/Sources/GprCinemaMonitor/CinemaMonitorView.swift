@@ -404,7 +404,7 @@ public struct CinemaMonitorView: View {
 
                     telemetryPill(
                         label: "CODEC",
-                        value: cam.status?.codec ?? "AN02",
+                        value: cam.status?.codec ?? "AN03",
                         accent: .orange,
                         active: activeDrawer == .codec
                     ) {
@@ -688,7 +688,7 @@ public struct CinemaMonitorView: View {
         case .codec:
             drawerShell(title: "GVID RAW CODEC") {
                 HStack(spacing: 8) {
-                    ForEach([("AN02", "an02"), ("AN01", "an01"), ("BL01", "bl01"), ("VC-5", "vc5")], id: \.0) { lbl, code in
+                    ForEach([("AN03", "an03"), ("AN02", "an02"), ("AN01", "an01"), ("BL01", "bl01"), ("VC-5", "vc5")], id: \.0) { lbl, code in
                         pillChoice(lbl, selected: cam.status?.codec.lowercased() == code) {
                             cam.sendControl([("codec", code)])
                             activeDrawer = .none
