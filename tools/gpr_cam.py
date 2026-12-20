@@ -117,6 +117,8 @@ def cmd_record(args):
                 cmd += ["--noise-read-sigma", args.noise_read_sigma]
             if args.codec in ("an01", "an02", "an03") and getattr(args, "step_sigma", None) is not None:
                 cmd += ["--step-sigma", args.step_sigma]
+            if args.codec == "an03" and getattr(args, "caq", "off") != "off":
+                cmd += ["--caq", args.caq]
             if args.paced:
                 cmd.append("--paced")
             res = run(cmd)
@@ -1012,6 +1014,8 @@ def cmd_ingest(args):
             ]
             if read_sigma is not None:
                 cmd += ["--noise-read-sigma", f"{float(read_sigma):.4f}"]
+            if args.codec == "an03" and getattr(args, "caq", "off") != "off":
+                cmd += ["--caq", args.caq]
             if noise_alpha is not None:
                 cmd += ["--noise-alpha", f"{float(noise_alpha):.5f}"]
 
@@ -1076,7 +1080,8 @@ def main():
     r.add_argument("--height", type=int, default=0)
     r.add_argument("--shutter-us", type=int, default=0, help="Manual shutter speed in microseconds (0 = AE)")
     r.add_argument("--gain", type=float, default=0.0, help="Manual analogue gain (0 = AGC)")
-    r.add_argument("--step-sigma", type=float, default=0.50, help="AN01/AN02 quantization step in noise sigma units")
+    r.add_argument("--step-sigma", type=float, default=0.50, help="AN01/AN02/AN03 quantization step in noise sigma units")
+    r.add_argument("--caq", choices=("off", "medium", "high"), default="off", help="AN03 Component-Aware Quantization (high = quarter-res 4:2:0 chroma)")
     r.add_argument("--noise-alpha", type=float, default=None, help="Calibrated shot-noise slope (ADU/e-) for AN01/AN02 fixture replay")
     r.add_argument("--noise-read-sigma", type=float, default=None, help="Calibrated read-noise std (ADU) for AN01/AN02 fixture replay")
     r.add_argument("--black-level", type=int, default=None, help="Sensor black level (ADU) override for AN01/AN02 fixture replay")
@@ -1256,7 +1261,8 @@ def main():
     ing.add_argument("--quality", type=int, choices=range(6), default=4)
     ing.add_argument("--fps", type=int, default=24)
     ing.add_argument("--max-frames", type=int, default=0, help="Optional limit on number of frames to ingest (0 = all)")
-    ing.add_argument("--step-sigma", type=float, default=0.75, help="AN01/AN02 quantization step in noise sigma units (default 0.75)")
+    ing.add_argument("--step-sigma", type=float, default=0.75, help="AN01/AN02/AN03 quantization step in noise sigma units (default 0.75)")
+    ing.add_argument("--caq", choices=("off", "medium", "high"), default="off", help="AN03 Component-Aware Quantization (high = quarter-res 4:2:0 chroma)")
     ing.add_argument("--noise-read-sigma", type=float, default=None, help="Override read noise std (ADU); auto-estimated if omitted")
     ing.add_argument("--noise-alpha", type=float, default=None, help="Override shot-noise gain (ADU/e-)")
     ing.add_argument("--no-auto-noise", action="store_true", help="Disable automatic temporal noise estimation from frames 0 & 1")

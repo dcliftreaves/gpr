@@ -124,6 +124,7 @@ struct NoiseCalibrationOverrides {
     float alpha_per_gain = 0.0f;   /* 0 = auto sensor model */
     float read_slope = 0.0f;
     float read_intercept = 0.0f;
+    uint32_t caq_mode = GPR_AN03_CAQ_OFF;
 };
 
 /* Empirically calibrated Poisson-Gaussian noise curve (measured via temporal PTC on Pi 5 IMX477). */
@@ -1646,6 +1647,12 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--shutter-us") && i + 1 < argc) shutter_us = (uint32_t)std::strtoul(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--gain") && i + 1 < argc) manual_gain = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--step-sigma") && i + 1 < argc) noise_ov.step_sigma = std::strtof(argv[++i], nullptr);
+        else if (!std::strcmp(argv[i], "--caq") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!std::strcmp(m, "off") || !std::strcmp(m, "0")) noise_ov.caq_mode = GPR_AN03_CAQ_OFF;
+            else if (!std::strcmp(m, "medium") || !std::strcmp(m, "med") || !std::strcmp(m, "1")) noise_ov.caq_mode = GPR_AN03_CAQ_MEDIUM;
+            else if (!std::strcmp(m, "high") || !std::strcmp(m, "420") || !std::strcmp(m, "2")) noise_ov.caq_mode = GPR_AN03_CAQ_HIGH;
+        }
         else if (!std::strcmp(argv[i], "--noise-alpha-1x") && i + 1 < argc) noise_ov.alpha_per_gain = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--noise-read-slope") && i + 1 < argc) noise_ov.read_slope = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(argv[i], "--noise-read-int") && i + 1 < argc) noise_ov.read_intercept = std::strtof(argv[++i], nullptr);
@@ -1932,6 +1939,8 @@ int main(int argc, char **argv) {
             cap = nullptr;
             return false;
         }
+        if (noise_ov.caq_mode != GPR_AN03_CAQ_OFF)
+            gpr_capture_set_an03_caq(cap, noise_ov.caq_mode);
         std::memcpy(active_codec, codec4, 4);
         active_clip_path = path;
         take_accepted = 0;

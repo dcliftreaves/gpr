@@ -279,6 +279,7 @@ int main(int argc,char **argv) {
         bool has_anscombe_override=false;
         int64_t black_level_ov=-1, white_level_ov=-1;
         float noise_alpha_ov=-1.0f, noise_read_sigma_ov=-1.0f, step_sigma_ov=-1.0f;
+        uint32_t caq_mode=GPR_AN03_CAQ_OFF;
         std::vector<std::string> inputs,metadata_paths,source_metadata;
         std::vector<std::string> preview_profiles;uint32_t preview_every=3,preview_delay=0,preview_fail_after=0;bool preview_option=false,preview_background=true;
         for (int a=1;a<argc;++a) {
@@ -323,6 +324,12 @@ int main(int argc,char **argv) {
             else if (k=="--noise-alpha") { noise_alpha_ov=std::stof(v); has_anscombe_override=true; }
             else if (k=="--noise-read-sigma") { noise_read_sigma_ov=std::stof(v); has_anscombe_override=true; }
             else if (k=="--step-sigma") { step_sigma_ov=std::stof(v); has_anscombe_override=true; }
+            else if (k=="--caq") {
+                if (v=="off" || v=="0") caq_mode=GPR_AN03_CAQ_OFF;
+                else if (v=="medium" || v=="med" || v=="1") caq_mode=GPR_AN03_CAQ_MEDIUM;
+                else if (v=="high" || v=="420" || v=="2") caq_mode=GPR_AN03_CAQ_HIGH;
+                else throw std::runtime_error("unsupported --caq mode (use off, medium, or high)");
+            }
             else {
                 uint64_t n=integer(v);
                 if (k=="--width") cfg.video.width=uint32_t(n);
@@ -450,6 +457,8 @@ int main(int argc,char **argv) {
         }
         if (create_error) throw std::runtime_error("capture create failed");
         std::unique_ptr<gpr_capture,decltype(&gpr_capture_destroy)> capture(created,gpr_capture_destroy);
+        if (caq_mode != GPR_AN03_CAQ_OFF && gpr_capture_set_an03_caq(created, caq_mode))
+            throw std::runtime_error("cannot configure AN03 CAQ mode");
 #if GPR_CAPTURE_HAS_PREVIEW
         output.capture=created;PreviewBeforeCaptureDestruction preview_guard{output};
         if (output.preview_sync_stages && gpr_capture_set_encoder_wait(created,Output::wait_preview,&output))
